@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -107,6 +109,40 @@ class ReefClient:
             artifact_version=artifact_version,
             extra_headers=extra_headers,
         )
+
+    def wait_ready(self, *, timeout_s: float = 600.0, interval_s: float = 5.0) -> None:
+        """Return once ``GET /healthz`` answers; raise ``TimeoutError`` after ``timeout_s``.
+
+        A service that refuses the connection or answers an error is still
+        starting (its engines load before ``/healthz`` answers), so both wait.
+        """
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                self.get("/healthz")
+                return
+            except (ReefClientError, OSError) as exc:
+                if time.monotonic() + interval_s > deadline:
+                    raise TimeoutError(f"{self.service_url} did not answer /healthz in {timeout_s} s") from exc
+            time.sleep(interval_s)
+
+    def create_scenario(self, name: str, **fields: Any) -> dict[str, Any]:
+        """``POST /reef/scenarios``: create the scenario ``name``, or read it.
+
+        The route is idempotent: an existing scenario answers 200 with its
+        current selections, a new one 201 with ``{scenario, owner,
+        components}``. ``fields`` are the route's other keys (``owner``,
+        ``artifact_id``, ``component``, ``serves``). A 409 is the service's
+        scenario limit, not an existing scenario, so it raises.
+        """
+        return self._post("/reef/scenarios", name, {"name": name, **fields})
+
+    def record(self, scenario: str, record_id: str) -> dict[str, Any]:
+        """``GET /reef/scenarios/{scenario}/records/{record_id}``: one record
+        with its ``payload``, such as the inference that a receipt names. A
+        record whose body expired raises ``ReefClientError`` with status 404."""
+        quoted = urllib.parse.quote(scenario, safe=""), urllib.parse.quote(record_id, safe="")
+        return self.get("/reef/scenarios/{}/records/{}".format(*quoted))
 
     def post(
         self,
