@@ -10,7 +10,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
 
 - [`client.py`](reef_client/client.py) is `ReefClient`, the
   ask/observe/report loop every example shares (see the
-  [Reef docs](https://github.com/Human-Agent-Society/reef/blob/main/docs/reference/reef-client.md)).
+  [Reef docs](https://github.com/Human-Agent-Society/reef/blob/main/docs/reference/reef-client.md)),
+  and the calls around it: `wait_ready` (until `/healthz` answers),
+  `create_scenario` (idempotent: an existing scenario answers 200) and
+  `record` (one record with its payload, such as the call a receipt names).
 - [`harness.py`](reef_client/harness.py) syncs an agent's harness with Reef
   (`reef-client harness connect|run|sync|status|disconnect`): it runs the
   agent with the artifact Reef serves as a layer over the person's own
