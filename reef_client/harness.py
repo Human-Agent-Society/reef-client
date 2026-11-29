@@ -1,6 +1,6 @@
 """Run an agent on the harness Reef evolves, over the person's own configuration, and keep the two in sync.
 
-    reef-client harness connect [SCENARIO] [--reef URL]
+    reef-client harness connect [SCENARIO] [--reef URL] [--harness-url URL]
     reef-client harness run [SCENARIO] [-- AGENT ARGS]
     reef-client harness sync [SCENARIO] [--discard]
     reef-client harness status [SCENARIO]
@@ -9,8 +9,10 @@
 ``connect`` sets a machine up in one command. It asks only for the harness,
 when Reef serves more than one, and the token, when Reef refuses the call
 without one (else ``REEF_TOKEN``); the Reef URL is ``--reef`` or
-``REEF_URL``. It installs the harness's head in a directory that this client
-owns. The artifact there is a plugin of the agent, and the agent's own
+``REEF_URL``. The harness routes, which read the head and take the sends, are
+at ``--harness-url`` or ``REEF_HARNESS_URL``, by default the Reef URL: name the
+harness service of a split deployment there. It installs the harness's head in
+a directory that this client owns. The artifact there is a plugin of the agent, and the agent's own
 commands, which the artifact names (``register``), install it, such as
 ``claude plugin install`` or ``pi install``: the agent then loads it in every
 session, beside the person's own configuration, which this client never
@@ -286,14 +288,16 @@ class HarnessInstall:
     """One scenario's harness installed on this machine as a layer, and the Reef it syncs with.
 
     Values: ``directory`` holds the installed files at their render paths and
-    ``INSTALL_FILE``, the record: the Reef URL, the scenario, the token, the
-    installed artifact, the digest of each installed file, the command that
-    runs the agent and the agent's commands that record and remove the
+    ``INSTALL_FILE``, the record: the Reef URL, the URL of the harness routes
+    (``harness_url``; an install from an older client has none and uses the
+    Reef URL), the scenario, the token, the installed artifact, the digest of
+    each installed file, the command that runs the agent and the agent's commands that record and remove the
     install (``run``), the templates of the files that sync (``synced``),
     once ``connect`` found it, the agent's own executable (``agent``), and
     the artifact whose files the agent's ``register`` commands last recorded
     (``registered``). The directory also holds ``SESSION_LOCK``, ``SYNC_LOCK`` and
-    ``SYNC_LOG``. ``client`` reaches the Reef the record names.
+    ``SYNC_LOG``. ``client`` reaches the Reef the record names, and
+    ``harness_client`` the harness routes.
     Purpose: ``connect`` makes one (``create``); the other commands read it
     back (``open``).
     """
@@ -302,6 +306,7 @@ class HarnessInstall:
         self.directory = directory
         self.record = record
         self.client = ReefClient(record["reef_url"], token=record.get("token"), timeout_s=timeout_s)
+        self.harness_client = ReefClient(self.harness_url, token=record.get("token"), timeout_s=timeout_s)
 
     @classmethod
     def open(cls, directory: Path, *, timeout_s: float = 60.0) -> HarnessInstall:
@@ -311,9 +316,24 @@ class HarnessInstall:
         return cls(directory, json.loads(path.read_text(encoding="utf-8")), timeout_s=timeout_s)
 
     @classmethod
-    def create(cls, directory: Path, reef_url: str, scenario: str, token: str | None) -> HarnessInstall:
-        record = {"reef_url": reef_url.rstrip("/"), "scenario": scenario, "token": token, "artifact_id": None}
+    def create(
+        cls, directory: Path, reef_url: str, scenario: str, token: str | None, harness_url: str | None = None
+    ) -> HarnessInstall:
+        """A new install of ``scenario``; ``harness_url``, the address of the harness routes, defaults to
+        ``reef_url``."""
+        record = {
+            "reef_url": reef_url.rstrip("/"),
+            "harness_url": (harness_url or reef_url).rstrip("/"),
+            "scenario": scenario,
+            "token": token,
+            "artifact_id": None,
+        }
         return cls(directory, {**record, "files": {}, "run": None, "synced": []})
+
+    @property
+    def harness_url(self) -> str:
+        """The address of the harness routes: ``harness_url``, or the Reef URL for an install from an older client."""
+        return self.record.get("harness_url") or self.record["reef_url"]
 
     def changed(self) -> list[str]:
         """The harness files of the install that differ from the installed artifact: changed, added or removed."""
@@ -324,12 +344,26 @@ class HarnessInstall:
 
     # -- the routes ------------------------------------------------------------------------------------------------
 
+    def not_found(self, exc: ReefClientError) -> HarnessSyncError:
+        """The error for a 404 from the harness routes, which may mean that ``harness_url`` serves none of them."""
+        return HarnessSyncError(
+            f"{self.harness_url} answered 404: {exc.body[:400]}. If the harness service of this Reef has another "
+            "address, connect again with --harness-url naming it"
+        )
+
     def head(self) -> dict[str, Any]:
         """The head artifact in the client form: the layer's files under this install, and the command."""
         query = urllib.parse.urlencode(
             {"form": "client", "service_url": self.record["reef_url"], "root": str(self.directory.resolve())}
         )
-        return self.client.get(f"/reef/harness?{query}", extra_headers={"x-reef-scenario": self.record["scenario"]})
+        try:
+            return self.harness_client.get(
+                f"/reef/harness?{query}", extra_headers={"x-reef-scenario": self.record["scenario"]}
+            )
+        except ReefClientError as exc:
+            if exc.status == 404:
+                raise self.not_found(exc) from exc
+            raise
 
     @property
     def installed_id(self) -> str | None:
@@ -338,9 +372,10 @@ class HarnessInstall:
 
     def import_files(self, files: Mapping[str, str]) -> dict[str, Any]:
         """``POST /reef/harness/import``; HarnessSyncError for a refusal the person resolves: a file that fails
-        Reef's checks (HTTP 400), a file that the head changed too, or a step that is running (HTTP 409)."""
+        Reef's checks (HTTP 400), a file that the head changed too, or a step that is running (HTTP 409), and for a
+        404, which may mean that ``harness_url`` serves no harness routes."""
         try:
-            answer, _ = self.client.post(
+            answer, _ = self.harness_client.post(
                 "/reef/harness/import",
                 self.record["scenario"],
                 {
@@ -355,6 +390,8 @@ class HarnessInstall:
         except ReefClientError as exc:
             if exc.status in (400, 409):
                 raise HarnessSyncError(exc.body) from exc
+            if exc.status == 404:
+                raise self.not_found(exc) from exc
             raise
         return answer
 
@@ -457,7 +494,7 @@ class HarnessInstall:
 
     def connect(self) -> dict[str, Any]:
         """Create the scenario when it is new and install its head; the head's manifest."""
-        self.client.post("/reef/scenarios", self.record["scenario"], {"name": self.record["scenario"]})
+        self.client.create_scenario(self.record["scenario"])
         manifest = self.head()
         self.install(manifest)
         return manifest
@@ -497,9 +534,11 @@ class HarnessInstall:
     def status(self) -> str:
         head = self.head()["artifact_id"]
         changed = self.changed()
+        harness_url = self.harness_url
+        on = self.record["reef_url"] + ("" if harness_url == self.record["reef_url"] else f" (harness: {harness_url})")
         return "\n".join(
             [
-                f"scenario {self.record['scenario']} on {self.record['reef_url']}: {self.record['run']['binary']}",
+                f"scenario {self.record['scenario']} on {on}: {self.record['run']['binary']}",
                 f"installed artifact {self.installed_id} at {self.directory}",
                 "the head" if head == self.installed_id else f"the head is artifact {head}: sync to install it",
                 f"changed, not sent: {', '.join(changed)}" if changed else "no file changed since the install",
@@ -605,24 +644,27 @@ def choose_harness(rows: Sequence[Mapping[str, Any]]) -> str:
     return str(matches[0]["scenario"])
 
 
-def connect(scenario: str | None, reef_url: str | None, directory: Path | None) -> str:
+def connect(scenario: str | None, reef_url: str | None, directory: Path | None, harness_url: str | None = None) -> str:
     """Set this machine up for ``scenario``'s harness: install its head as a layer, install the agent when the
     machine lacks it, and make the agent's own command run through Reef; what the person must still know.
 
     It asks only for the harness, when Reef serves more than one, and the token, when Reef refuses the call without
-    one; the URL is asked for only when neither ``reef_url`` nor ``REEF_URL`` gives it.
+    one; the URL is asked for only when neither ``reef_url`` nor ``REEF_URL`` gives it. The list and the create of
+    scenarios go to the Reef URL; the head and the sends go to ``harness_url``, else ``REEF_HARNESS_URL``, else the
+    Reef URL.
     """
     reef_url = reef_url or os.environ.get("REEF_URL") or ask("Reef URL:")
+    harness_url = harness_url or os.environ.get("REEF_HARNESS_URL") or None
     token = os.environ.get("REEF_TOKEN") or None
     try:
-        rows = ReefClient(reef_url, token=token).get("/reef/scenarios")["scenarios"]
+        rows = ReefClient(reef_url, token=token).scenarios()
     except ReefClientError as exc:
         if exc.status != 401:
             raise
         token = ask("Reef token:", secret=True) or None
-        rows = ReefClient(reef_url, token=token).get("/reef/scenarios")["scenarios"]
+        rows = ReefClient(reef_url, token=token).scenarios()
     scenario = scenario or choose_harness(rows)
-    install = HarnessInstall.create(directory or installs_root() / scenario, reef_url, scenario, token)
+    install = HarnessInstall.create(directory or installs_root() / scenario, reef_url, scenario, token, harness_url)
     manifest = install.connect()
     binary, pinned = manifest["run"]["binary"], manifest["run"].get("install")
     agent = find_agent(binary) or installed_agent(binary, pinned)
@@ -664,6 +706,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     connect_command = commands.add_parser("connect", help="set this machine up: the layer, the agent and its command")
     connect_command.add_argument("scenario", nargs="?", help="the harness's scenario; asked for when Reef has several")
     connect_command.add_argument("--reef", help="the Reef URL, such as http://127.0.0.1:8900; else REEF_URL")
+    connect_command.add_argument(
+        "--harness-url",
+        help="the address of the harness routes, such as a split deployment's harness service; else "
+        "REEF_HARNESS_URL, else the Reef URL",
+    )
     for name, help in (
         ("run", "sync, run the agent, and send its changes when it exits; arguments after -- go to the agent"),
         ("sync", "send the changed files and install the head"),
@@ -681,7 +728,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("only run takes the agent's arguments after --")
     try:
         if arguments.command == "connect":
-            print(connect(arguments.scenario, arguments.reef, arguments.dir))
+            print(connect(arguments.scenario, arguments.reef, arguments.dir, arguments.harness_url))
             return
         directory = arguments.dir or install_directory(arguments.scenario)
         timeout_s = RUN_SYNC_TIMEOUT_S if arguments.command == "run" else 60.0

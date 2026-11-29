@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,7 @@ from reef_client.harness import (
     install_agent,
     install_directory,
     locked,
+    main,
     read_tree,
     route_through_reef,
     split_command,
@@ -186,3 +189,115 @@ def test_a_missing_agent_installs_its_pinned_npm_package(tmp_path: Path, monkeyp
     assert executable == str(prefix / "node_modules" / ".bin" / "agent")
     arguments = ["install", "--prefix", str(prefix), "--no-fund", "--no-audit", "--loglevel=error", "@acme/agent@1.2.3"]
     assert (prefix / "args").read_text().split() == arguments
+
+
+class FakeService:
+    """One address of a split Reef: it answers the paths in ``answers`` and 404 for the others, and keeps the
+    requests it got, by method and path."""
+
+    def __init__(self, answers: dict[tuple[str, str], dict]) -> None:
+        self.answers = answers
+        self.requests: list[tuple[str, str]] = []
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                pass
+
+            def answer(self, method: str) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                path = self.path.split("?")[0]
+                service.requests.append((method, path))
+                answer = service.answers.get((method, path))
+                data = b"404: Not Found" if answer is None else json.dumps(answer).encode()
+                self.send_response(404 if answer is None else 200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                self.answer("GET")
+
+            def do_POST(self) -> None:
+                self.answer("POST")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+HEAD = {
+    "artifact_id": "r1",
+    "files": {"claude/CLAUDE.md": "Be brief.\n"},
+    "run": {"binary": "claude"},
+    "synced": SYNCED,
+}
+
+
+@pytest.fixture
+def split_reef():
+    control = FakeService(
+        {
+            ("GET", "/reef/scenarios"): {"scenarios": [{"scenario": "s"}]},
+            ("POST", "/reef/scenarios"): {"scenario": "s"},
+        }
+    )
+    harness = FakeService({("GET", "/reef/harness"): HEAD, ("POST", "/reef/harness/import"): {"changed": False}})
+    yield control, harness
+    control.close()
+    harness.close()
+
+
+def test_the_harness_routes_go_to_the_harness_url_and_the_scenarios_to_reef(tmp_path: Path, split_reef) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url + "/")
+    install.connect()
+    install.import_files({"claude/CLAUDE.md": "Briefer.\n"})
+    assert control.requests == [("POST", "/reef/scenarios")]
+    assert harness.requests == [("GET", "/reef/harness"), ("POST", "/reef/harness/import")]
+    saved = json.loads((tmp_path / "s" / INSTALL_FILE).read_text())
+    assert saved["reef_url"] == control.url and saved["harness_url"] == harness.url
+    assert f"on {control.url} (harness: {harness.url})" in HarnessInstall.open(tmp_path / "s").status()
+
+
+def test_an_install_without_a_harness_url_reads_the_head_from_reef_and_a_404_says_to_reconnect(
+    tmp_path: Path, split_reef
+) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", harness.url, "s", token=None)
+    install.install(HEAD)
+    record = json.loads((tmp_path / "s" / INSTALL_FILE).read_text())
+    record.pop("harness_url")
+    (tmp_path / "s" / INSTALL_FILE).write_text(json.dumps(record))
+    # An install from an older client has only the Reef URL, and keeps working where that URL serves the harness.
+    assert HarnessInstall.open(tmp_path / "s").head() == HEAD
+    record["reef_url"] = control.url
+    (tmp_path / "s" / INSTALL_FILE).write_text(json.dumps(record))
+    with pytest.raises(HarnessSyncError, match=f"{control.url} answered 404: 404: Not Found. .* --harness-url"):
+        HarnessInstall.open(tmp_path / "s").head()
+
+
+def test_connect_takes_the_harness_url_from_the_option_else_the_variable(tmp_path: Path, monkeypatch, split_reef):
+    control, harness = split_reef
+    records = []
+
+    def stop(self: HarnessInstall) -> None:
+        records.append(dict(self.record))
+        raise HarnessSyncError("stop")
+
+    monkeypatch.setattr(HarnessInstall, "connect", stop)
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.setenv("REEF_HARNESS_URL", harness.url)
+    with pytest.raises(SystemExit, match="stop"):
+        main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "a")])
+    with pytest.raises(SystemExit, match="stop"):
+        main(["connect", "s", "--reef", control.url, "--harness-url", "http://other.invalid", "--dir", str(tmp_path)])
+    monkeypatch.delenv("REEF_HARNESS_URL")
+    with pytest.raises(SystemExit, match="stop"):
+        main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "c")])
+    assert [record["harness_url"] for record in records] == [harness.url, "http://other.invalid", control.url]
+    assert control.requests == [("GET", "/reef/scenarios")] * 3

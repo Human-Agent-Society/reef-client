@@ -24,7 +24,8 @@ import package is the inner [`reef_client/`](reef_client) directory:
   a background process sends what the session changed in the layer, such as
   Claude Code's memory, so the terminal is back at once. While a training
   step runs, Reef refuses the send, and the change waits for the next `run`
-  or `sync`.
+  or `sync`. In a split deployment, give the harness service with
+  `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
 - [`sse.py`](reef_client/sse.py) converts between buffered chat completions
@@ -55,6 +56,39 @@ pip install -e .
 
 The package is standard library only — copying the inner `reef_client/`
 directory into your harness works too.
+
+## The scenario loop
+
+```python
+import os
+
+from reef_client import ReefClient
+
+scenario = "hello-reef"
+reef = ReefClient("http://127.0.0.1:8900", token=os.environ.get("REEF_TOKEN"), timeout_s=300)
+reef.create_scenario(scenario)
+reef.wait_for_inference(scenario, timeout_s=1800)
+after_commit_number = 0  # a new scenario has no training commit yet
+for step in range(3):
+    request = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}]}
+    response, receipt = reef.inference_with_record(scenario, "/v1/chat/completions", request)
+    score = float("4" in response["choices"][0]["message"]["content"])
+    reef.report(scenario, {"score": score}, references=[receipt], check=True)
+    commit = reef.wait_for_commit(scenario, after_commit_number=after_commit_number, timeout_s=3600)
+    after_commit_number = commit["commit_number"]
+```
+
+- `wait_for_commit` returns the first commit after `after_commit_number`
+  that training made and that activated an artifact, so the scenario serves
+  a new version. `operation=None` and `require_activated=False` widen the
+  match. It raises `TimeoutError` after `timeout_s`.
+- `report(..., check=True)` checks the body against the scenario's
+  `report_schema` (`contract(scenario)`) before it sends it, and raises
+  `ReportCheckError` (HTTP status 400) that names the field, such as
+  `metadata.passed is required`.
+- In a split deployment, the model calls (`inference*`) and
+  `wait_for_inference` go to the inference service, and the other calls,
+  `report` included, go to control: use one client for each.
 
 ## Import existing records
 
