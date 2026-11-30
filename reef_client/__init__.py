@@ -12,12 +12,13 @@ The client and skill helpers are re-exported here; import the ``sse`` and
 so ``python -m reef_client.serve`` stays the single import of that module.
 """
 
-from reef_client.client import ReefClient, ReefClientError
+from reef_client.client import ReefClient, ReefClientError, ReportCheckError
 from reef_client.skill import SkillNotServedError, fetch_skill, sync_skill
 
 __all__ = [
     "ReefClient",
     "ReefClientError",
+    "ReportCheckError",
     "SkillNotServedError",
     "fetch_skill",
     "sync_skill",

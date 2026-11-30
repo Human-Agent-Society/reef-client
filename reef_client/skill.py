@@ -20,7 +20,10 @@ class SkillNotServedError(RuntimeError):
 
 
 def fetch_skill(url: str, scenario: str, token: str | None = None) -> tuple[str, str]:
-    """Return (skill text, version) from the scenario's harness manifest."""
+    """Return (skill text, version) from the scenario's harness manifest.
+
+    ``url`` is the address of the harness routes: the harness service in a split deployment, else Reef.
+    """
     headers = {"x-reef-scenario": scenario}
     if token:
         headers["Authorization"] = f"Bearer {token}"
