@@ -6,54 +6,37 @@ Two directions, both stdlib-only:
   ``chat.completion.chunk`` events. Training capture forces non-streaming
   upstream (the complete response is needed for trajectory capture), but
   streaming clients must still receive a protocol-valid stream.
-* ``SSEAccumulator`` does the inverse: it consumes a live
-  ``chat.completion.chunk`` stream and rebuilds the buffered completion,
-  while retaining Reef's terminal ``agent_record_id`` receipt, so a
-  passthrough proxy can capture trajectories without delaying the
-  client-facing stream.
+* ``SSEAccumulator`` does the inverse: it consumes the bytes of a live stream
+  and rebuilds the buffered response, with Reef's terminal ``agent_record_id``
+  receipt, so a passthrough proxy can capture trajectories without delaying
+  the client-facing stream. The rules of the fold are the ones of
+  ``reef_client.provider_protocol.StreamFold``, which Reef applies too.
 
 Both directions carry every field of a message, not a list of known ones: a field that one of them dropped, such
 as a reasoning model's ``reasoning``, never reached the agent, which then sent the model a history without it.
-The accumulator reads the three streams that a model call can answer with: Chat Completions chunks, OpenAI
-Responses events and Anthropic Messages events.
 """
 
 from __future__ import annotations
 
-import codecs
 import json
 from typing import Any
 
+from reef_client.provider_protocol import (
+    CHOICE_FIELDS,
+    CHUNK_FIELDS,
+    MESSAGE_EVENTS,
+    SSE_DONE,
+    SSEFrameDecoder,
+    StreamFold,
+    added_up,
+    frame_payloads,
+)
 
 #: The message fields that carry a model's reasoning text: vLLM writes ``reasoning``, and others ``reasoning_content``.
 #: Both directions carry them as they carry any other field; the name stays for callers of 0.4.1.
 REASONING_FIELDS = ("reasoning", "reasoning_content")
-#: The delta fields that ``SSEAccumulator`` adds up by their own rules; it keeps every other field as it comes.
+#: The message fields that ``synthesize_sse_events`` emits by their own rules; it emits every other field as it is.
 MESSAGE_FIELDS = ("role", "content", "tool_calls")
-#: The chunk fields that ``SSEAccumulator`` reads by their own rules; it keeps every other one, the last value wins.
-CHUNK_FIELDS = ("id", "object", "created", "model", "choices", "usage", "reef")
-#: The choice fields that ``SSEAccumulator`` reads by their own rules.
-CHOICE_FIELDS = ("index", "delta", "finish_reason")
-#: The event types of an Anthropic Messages stream.
-MESSAGE_EVENTS = (
-    "message_start",
-    "content_block_start",
-    "content_block_delta",
-    "content_block_stop",
-    "message_delta",
-    "message_stop",
-    "ping",
-)
-
-
-def added_up(kept: Any, value: Any) -> Any:
-    """``value`` added to ``kept``, the value so far of one field of a stream: text and lists add up, and any other
-    value replaces ``kept``. Purpose: the accumulator keeps a field that it has no rule for as the stream sent it."""
-    if isinstance(value, str) and (kept is None or isinstance(kept, str)):
-        return (kept or "") + value
-    if isinstance(value, list) and isinstance(kept, list):
-        return kept + value
-    return value
 
 
 def synthesize_sse_events(
@@ -142,231 +125,69 @@ def synthesize_sse_events(
 
 
 class SSEAccumulator:
-    """Rebuild a buffered chat completion from a chunk stream.
+    """Rebuild the buffered response of a reply from the bytes of its Server-Sent Events stream.
 
-    Feed raw response bytes as they arrive; ``completion`` then returns a
-    dict shaped like a non-streaming chat completion. Delta concatenation
-    follows OpenAI semantics: content and tool-call arguments accumulate by
-    (choice index, tool-call index), scalar fields keep their first value.
-    Every other delta field is kept under its own name: text adds up, another
-    value replaces the one before it. Each other field of a choice adds up the
-    same way, lists too (``token_ids``), and ``logprobs.content`` adds up; each
-    other field of a chunk keeps its last value.
+    Feed raw response bytes as they arrive, then call ``finish``; ``completion`` is then the response that the
+    request returns without streaming, in the stream's own dialect (Chat Completions, Responses or Anthropic
+    Messages), and ``agent_record_id`` is Reef's receipt from the end of the stream. ``StreamFold`` of
+    ``reef_client.provider_protocol`` defines the fold. ``done`` is true once the stream sent ``[DONE]``.
 
-    An OpenAI Responses stream gives the response that its last event holding one
-    carries (``response.completed``, ``response.incomplete`` or
-    ``response.failed``). An Anthropic Messages stream gives the message that its
-    events build: ``message_start`` gives the message, each content block adds up
-    its deltas (``input_json_delta`` text becomes the block's ``input`` when the
-    block stops), and ``message_delta`` sets its delta, adds its ``usage`` and sets
-    each other field it holds. An ``error`` event of either stream is the
-    completion when the stream gave nothing else.
+    Each JSON event goes through ``_apply_chunk``, so a subclass can change an event before the fold reads it.
     """
 
     def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")()
-        self._buffer = ""
+        self.decoder = SSEFrameDecoder()
+        self.fold = StreamFold()
         self.done = False
-        self.id = ""
-        self.model = ""
-        self.created = 0
-        self.usage: dict[str, Any] | None = None
-        self.agent_record_id: str | None = None
-        self._extra: dict[str, Any] = {}
-        self._response: dict[str, Any] | None = None
-        self._message: dict[str, Any] | None = None
-        self._blocks: dict[int, dict[str, Any]] = {}
-        self._partial_json: dict[int, str] = {}
-        self._error: dict[str, Any] | None = None
-        self._choices: dict[int, dict[str, Any]] = {}
 
     def feed(self, data: bytes) -> None:
-        self._buffer += self._decoder.decode(data)
-        while "\n" in self._buffer:
-            line, self._buffer = self._buffer.split("\n", 1)
-            self._handle_line(line.strip())
+        for frame in self.decoder.feed(data):
+            self.read_frame(frame)
 
     def finish(self) -> None:
-        """Flush any trailing bytes once the response is exhausted."""
-        tail = self._buffer + self._decoder.decode(b"", final=True)
-        self._buffer = ""
-        if tail.strip():
-            self._handle_line(tail.strip())
+        """Read the bytes of a last event that no empty line ended, once the response is exhausted."""
+        self.read_frame(self.decoder.finish())
 
-    def _handle_line(self, line: str) -> None:
-        if not line or line.startswith(":") or not line.startswith("data:"):
-            return  # blank separator, keepalive comment, or event:/id: field
-        data = line[len("data:") :].strip()
-        if data == "[DONE]":
-            self.done = True
-            return
-        try:
-            chunk = json.loads(data)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            # A malformed frame costs its own content, never the stream: the
-            # relay is mid-flight to the client and the turn is still worth
-            # capturing from the frames that do parse.
-            return
-        if isinstance(chunk, dict):
-            self._apply_chunk(chunk)
+    def read_frame(self, frame: bytes) -> None:
+        for payload in frame_payloads(frame):
+            if payload == SSE_DONE:
+                self.done = True
+                continue
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                # A malformed frame costs its own content, never the stream: the
+                # relay is mid-flight to the client and the turn is still worth
+                # capturing from the frames that do parse.
+                continue
+            if isinstance(chunk, dict):
+                self._apply_chunk(chunk)
 
     def _apply_chunk(self, chunk: dict[str, Any]) -> None:
-        kind = chunk.get("type")
-        if kind == "error":
-            self._error = chunk
-            return
-        if isinstance(kind, str) and kind.startswith("response."):
-            if isinstance(chunk.get("response"), dict):
-                self._response = chunk["response"]
-            return
-        if kind in MESSAGE_EVENTS:
-            self._apply_message_event(chunk)
-            return
-        self.id = chunk.get("id") or self.id
-        self.model = chunk.get("model") or self.model
-        self.created = chunk.get("created") or self.created
-        if chunk.get("usage") is not None:
-            self.usage = chunk["usage"]
-        reef = chunk.get("reef")
-        if isinstance(reef, dict) and isinstance(reef.get("agent_record_id"), str):
-            self.agent_record_id = reef["agent_record_id"]
-        for field, value in chunk.items():
-            if field not in CHUNK_FIELDS and value is not None:
-                self._extra[field] = value
-        for choice in chunk.get("choices") or []:
-            index = choice.get("index", 0)
-            slot = self._choices.setdefault(
-                index,
-                {"role": None, "content": [], "tool_calls": {}, "finish_reason": None, "fields": {}, "choice": {}},
-            )
-            delta = choice.get("delta") or {}
-            if delta.get("role"):
-                slot["role"] = delta["role"]
-            if delta.get("content"):
-                slot["content"].append(delta["content"])
-            for field, value in delta.items():
-                if field in MESSAGE_FIELDS or value is None:
-                    continue
-                if value != "" or field in slot["fields"]:
-                    slot["fields"][field] = added_up(slot["fields"].get(field), value)
-            for field, value in choice.items():
-                if field in CHOICE_FIELDS or value is None:
-                    continue
-                kept = slot["choice"].get(field)
-                if (
-                    field == "logprobs"
-                    and isinstance(value, dict)
-                    and isinstance(kept, dict)
-                    and isinstance(value.get("content"), list)
-                    and isinstance(kept.get("content"), list)
-                ):
-                    slot["choice"][field] = {**kept, **value, "content": kept["content"] + value["content"]}
-                else:
-                    slot["choice"][field] = added_up(kept, value)
-            for call in delta.get("tool_calls") or []:
-                acc = slot["tool_calls"].setdefault(
-                    call.get("index", 0), {"id": None, "type": None, "name": [], "arguments": []}
-                )
-                if call.get("id"):
-                    acc["id"] = call["id"]
-                if call.get("type"):
-                    acc["type"] = call["type"]
-                function = call.get("function") or {}
-                if function.get("name"):
-                    acc["name"].append(function["name"])
-                if function.get("arguments"):
-                    acc["arguments"].append(function["arguments"])
-            if choice.get("finish_reason"):
-                slot["finish_reason"] = choice["finish_reason"]
+        self.fold.add(chunk)
 
-    def _apply_message_event(self, event: dict[str, Any]) -> None:
-        kind = event["type"]
-        if kind == "message_start" and isinstance(event.get("message"), dict):
-            self._message = dict(event["message"])
-            for index, block in enumerate(self._message.get("content") or []):
-                if isinstance(block, dict):
-                    self._blocks[index] = dict(block)
-            return
-        index = event.get("index")
-        if kind == "content_block_start" and isinstance(index, int) and isinstance(event.get("content_block"), dict):
-            self._blocks[index] = dict(event["content_block"])
-            return
-        if kind == "content_block_delta" and isinstance(index, int) and isinstance(event.get("delta"), dict):
-            block = self._blocks.setdefault(index, {})
-            for field, value in event["delta"].items():
-                if field == "type" or value is None:
-                    continue
-                if field == "partial_json" and isinstance(value, str):
-                    self._partial_json[index] = self._partial_json.get(index, "") + value
-                elif field == "citation":
-                    block.setdefault("citations", []).append(value)
-                else:
-                    block[field] = added_up(block.get(field), value)
-            return
-        if kind == "content_block_stop" and isinstance(index, int) and index in self._partial_json:
-            text = self._partial_json.pop(index)
-            try:
-                self._blocks.setdefault(index, {})["input"] = json.loads(text) if text else {}
-            except json.JSONDecodeError:
-                # The tool's arguments as the model wrote them: a capture keeps what the stream sent.
-                self._blocks[index]["input"] = text
-            return
-        if kind == "message_delta":
-            message = self._message if self._message is not None else {}
-            self._message = message
-            if isinstance(event.get("delta"), dict):
-                message.update({field: value for field, value in event["delta"].items()})
-            if isinstance(event.get("usage"), dict):
-                usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-                message["usage"] = {**usage, **event["usage"]}
-            for field, value in event.items():
-                if field not in ("type", "delta", "usage") and value is not None:
-                    message[field] = value
+    @property
+    def agent_record_id(self) -> str | None:
+        return self.fold.agent_record_id
+
+    @property
+    def usage(self) -> dict[str, Any] | None:
+        return self.fold.usage
 
     @property
     def completion(self) -> dict[str, Any] | None:
-        """The accumulated completion, or None if no chunk arrived yet: a chat completion, an OpenAI response or
+        """The accumulated response, or None if no event built one yet: a chat completion, an OpenAI response or
         an Anthropic message, as the stream was."""
-        if self._response is not None:
-            return self._response
-        if self._message is not None:
-            for index, text in self._partial_json.items():
-                # A block that never stopped: keep the arguments as they came.
-                self._blocks.setdefault(index, {}).setdefault("input", text)
-            return {**self._message, "content": [self._blocks[index] for index in sorted(self._blocks)]}
-        if not self._choices and self.usage is None:
-            return self._error
-        choices = []
-        for index in sorted(self._choices):
-            slot = self._choices[index]
-            message: dict[str, Any] = {
-                "role": slot["role"] or "assistant",
-                "content": "".join(slot["content"]),
-            }
-            message.update({field: value for field, value in slot["fields"].items() if value != ""})
-            if slot["tool_calls"]:
-                message["tool_calls"] = [
-                    {
-                        "id": acc["id"],
-                        "type": acc["type"] or "function",
-                        "function": {
-                            "name": "".join(acc["name"]),
-                            "arguments": "".join(acc["arguments"]),
-                        },
-                    }
-                    for _, acc in sorted(slot["tool_calls"].items())
-                ]
-            choices.append(
-                {"index": index, "message": message, "finish_reason": slot["finish_reason"], **slot["choice"]}
-            )
-        completion: dict[str, Any] = {
-            **self._extra,
-            "id": self.id,
-            "object": "chat.completion",
-            "created": self.created,
-            "model": self.model,
-            "choices": choices,
-        }
-        if self.usage is not None:
-            completion["usage"] = self.usage
-        return completion
+        return self.fold.response
+
+
+__all__ = [
+    "CHOICE_FIELDS",
+    "CHUNK_FIELDS",
+    "MESSAGE_EVENTS",
+    "MESSAGE_FIELDS",
+    "REASONING_FIELDS",
+    "SSEAccumulator",
+    "added_up",
+    "synthesize_sse_events",
+]

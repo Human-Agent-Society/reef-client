@@ -28,9 +28,14 @@ import package is the inner [`reef_client/`](reef_client) directory:
   `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
+- [`provider_protocol.py`](reef_client/provider_protocol.py) holds the
+  provider wire format that Reef applies too: the model-call routes, the
+  provider headers, the SSE frame reader, and `StreamFold`, which turns a
+  streamed Chat Completions, Responses or Anthropic Messages reply into the
+  response the request returns without streaming, with Reef's receipt.
 - [`sse.py`](reef_client/sse.py) converts between buffered chat completions
   and OpenAI-style SSE chunk streams in both directions
-  (`synthesize_sse_events` / `SSEAccumulator`).
+  (`synthesize_sse_events` / `SSEAccumulator`, which folds with `StreamFold`).
 - [`serve.py`](reef_client/serve.py) is serve mode: a local sidecar that
   agents treat as their model endpoint (`python -m reef_client.serve`),
   owning session stamping, trajectory capture, receipt collection, and SSE
