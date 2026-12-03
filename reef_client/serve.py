@@ -165,6 +165,7 @@ class ServeConfig:
     # SSE for streaming clients — required when the upstream needs the
     # complete response for capture (e.g. reef's training block).
     force_non_stream: bool = False
+    # The routes whose calls are captured, matched without the query: ``/v1/messages?beta=true`` is ``/v1/messages``.
     capture_paths: tuple[str, ...] = ("/v1/chat/completions",)
     capture_limit: int = 10000
     timeout_s: float = 7200.0
@@ -408,7 +409,7 @@ def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequ
             response_headers = {key.lower(): value for key, value in response.getheaders()}
             receipt = response_headers.get(RECEIPT_HEADER)
             is_sse = "text/event-stream" in response_headers.get("content-type", "")
-            capture = forward_path in config.capture_paths and request_json is not None
+            capture = urlsplit(forward_path).path in config.capture_paths and request_json is not None
 
             if is_sse:
                 accumulator = self._relay_stream(response)
