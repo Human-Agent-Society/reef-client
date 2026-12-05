@@ -91,6 +91,57 @@ def test_a_responses_stream_without_a_terminal_event_keeps_its_finished_items_an
     }
 
 
+OVERLOADED = {"type": "overloaded_error", "message": "busy"}
+
+
+def test_an_error_event_after_the_terminal_event_reaches_the_response_of_each_api() -> None:
+    chat = fold_stream([chunk({"role": "assistant", "content": "hi"}, finish_reason="stop"), {"error": OVERLOADED}])
+    message = fold_stream(
+        [
+            {"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": []}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "error", "error": OVERLOADED},
+        ]
+    )
+    response = fold_stream(
+        [
+            {"type": "response.completed", "response": {"object": "response", "status": "completed", "error": None}},
+            {"type": "error", "code": "server_error", "message": "busy", "sequence_number": 3},
+        ]
+    )
+
+    assert chat is not None and chat["choices"][0]["finish_reason"] == "stop" and chat["error"] == OVERLOADED
+    assert message is not None and message["stop_reason"] == "end_turn" and message["error"] == OVERLOADED
+    assert response is not None and response["status"] == "completed"
+    assert response["error"] == {"code": "server_error", "message": "busy", "sequence_number": 3}
+
+
+def test_a_chat_error_chunk_keeps_its_choices_and_usage() -> None:
+    # OpenRouter ends a stream that fails midway with a chunk that has both an error and a choice.
+    response = fold_stream(
+        [
+            chunk({"role": "assistant", "content": "hi"}),
+            {**chunk({"content": ""}, finish_reason="error"), "error": OVERLOADED, "usage": {"prompt_tokens": 3}},
+        ]
+    )
+
+    assert response is not None and response["error"] == OVERLOADED and response["usage"] == {"prompt_tokens": 3}
+    assert response["choices"][0]["message"]["content"] == "hi"
+    assert response["choices"][0]["finish_reason"] == "error"
+
+
+def test_a_stream_without_an_error_event_has_no_error() -> None:
+    response = fold_stream([chunk({"role": "assistant", "content": "hi"}, finish_reason="stop")])
+
+    assert response is not None and "error" not in response
+
+
+def test_an_error_chunk_alone_is_the_response() -> None:
+    assert fold_stream([{"error": OVERLOADED}]) == {"error": OVERLOADED}
+
+
 def test_stream_events_stops_at_done() -> None:
     body = b'data: {"a": 1}\n\ndata: [DONE]\n\ndata: {"b": 2}\n\n'
 

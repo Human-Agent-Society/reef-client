@@ -340,7 +340,18 @@ class StreamFold:
       tool block becomes its ``input``; text that does not parse stays as the
       block's ``partial_json``, without an ``input``. ``message_delta`` sets
       the fields of its delta, adds its ``usage`` and sets each other field.
-    - An ``error`` event is the response of a stream that gave nothing else.
+    - **Error events.** An event is an error event when its ``type`` is
+      ``error`` (Anthropic Messages, OpenAI Responses) or it has a top-level
+      ``error`` that is not null (the error chunk of a chat stream, which
+      vLLM and SGLang send on every route). The fold keeps the last one. An
+      event of type ``error`` folds nothing else. A chat chunk with an
+      ``error`` still folds as a chunk, so that its ``choices`` and
+      ``usage``, such as OpenRouter's ``finish_reason`` ``error``, stay. The
+      response of a stream that gave nothing else is the error event. Any
+      other response gets the top-level field ``error``: the ``error`` of
+      the event, or, when it has none, the event's fields other than
+      ``type``. A reader that sees ``error`` knows that the stream failed,
+      even after its terminal event.
     """
 
     def __init__(self) -> None:
@@ -369,9 +380,11 @@ class StreamFold:
         if isinstance(reef, Mapping) and isinstance(reef.get("agent_record_id"), str):
             self.agent_record_id = reef["agent_record_id"]
         kind = event.get("type")
-        if kind == "error":
+        if kind == "error" or event.get("error") is not None:
             self.error = dict(event)
-        elif isinstance(kind, str) and kind.startswith("response."):
+        if kind == "error":
+            return
+        if isinstance(kind, str) and kind.startswith("response."):
             self.add_responses_event(kind, event)
         elif kind in MESSAGE_EVENTS:
             self.add_message_event(kind, event)
@@ -513,7 +526,19 @@ class StreamFold:
 
     @property
     def response(self) -> dict[str, Any] | None:
-        """The folded response, in the dialect of the events; None while no event builds one."""
+        """The folded response, in the dialect of the events; None while no event builds one. After an error
+        event, a response that the other events build carries the error as its top-level ``error``."""
+        folded = self.folded_response()
+        if folded is None or self.error is None or folded is self.error:
+            return folded
+        error = self.error.get("error")
+        if error is None:
+            error = {field: value for field, value in self.error.items() if field != "type"}
+        return {**folded, "error": error}
+
+    def folded_response(self) -> dict[str, Any] | None:
+        """The response that the events other than error events build, or the last error event when they build
+        none; None when no event arrived."""
         if self.terminal_response is not None:
             return self.terminal_response
         if self.last_response is not None or self.output_items or self.output_text:
