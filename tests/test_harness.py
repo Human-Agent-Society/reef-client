@@ -74,6 +74,58 @@ def test_an_install_writes_the_token_keeps_the_command_and_sees_an_edit(tmp_path
     assert install.changed() == ["claude/CLAUDE.md", "claude/memory/MEMORY.md"]
 
 
+@pytest.mark.parametrize("path", ["../outside/x", "{outside}/x", "", "claude/./x", "claude//x", "claude/"])
+def test_an_install_refuses_a_path_outside_the_install_and_writes_nothing(tmp_path: Path, path: str) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    path = path.format(outside=tmp_path / "outside")
+    files = {"claude/CLAUDE.md": "Be brief.\n", path: "x\n"}
+    with pytest.raises(HarnessSyncError, match=re.escape(repr(path))):
+        install.install({"artifact_id": "r1", "files": files, "run": {}, "synced": SYNCED})
+    assert not (tmp_path / "s").exists() and not (tmp_path / "outside").exists()
+
+
+def test_an_install_never_removes_a_recorded_path_outside_the_install(tmp_path: Path) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install({"artifact_id": "r1", "files": {"claude/CLAUDE.md": "Be brief.\n"}, "run": {}, "synced": []})
+    (tmp_path / "x").write_text("mine\n")
+    install.record["files"]["../x"] = "x"
+    with pytest.raises(HarnessSyncError, match=re.escape("'../x'")):
+        install.install({"artifact_id": "r2", "files": {}, "run": {}, "synced": []})
+    assert (tmp_path / "x").read_text() == "mine\n"
+    assert (tmp_path / "s" / "claude" / "CLAUDE.md").read_text() == "Be brief.\n"
+
+
+def test_an_install_writes_nothing_through_a_symlink(tmp_path: Path) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    rules = {"claude/CLAUDE.md": "Be brief.\n"}
+    install.install({"artifact_id": "r1", "files": rules, "run": {}, "synced": []})
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "CLAUDE.md").write_text("mine\n")
+    (tmp_path / "s" / "plugin").symlink_to(elsewhere, target_is_directory=True)
+    for path in ["plugin/CLAUDE.md", "plugin/new/x"]:
+        with pytest.raises(HarnessSyncError, match=f"plugin is a symlink, on the way to '{path}'"):
+            install.install({"artifact_id": "r2", "files": {**rules, path: "Reef's\n"}, "run": {}, "synced": []})
+    # A symlink where a file goes is refused, not replaced, whether the head writes or removes the file.
+    (tmp_path / "s" / "claude" / "CLAUDE.md").unlink()
+    (tmp_path / "s" / "claude" / "CLAUDE.md").symlink_to(elsewhere / "CLAUDE.md")
+    for files in [{"claude/CLAUDE.md": "Reef's\n"}, {}]:
+        with pytest.raises(HarnessSyncError, match="CLAUDE.md is a symlink"):
+            install.install({"artifact_id": "r2", "files": files, "run": {}, "synced": []})
+    assert sorted(path.name for path in elsewhere.iterdir()) == ["CLAUDE.md"]
+    assert (elsewhere / "CLAUDE.md").read_text() == "mine\n"
+    assert (tmp_path / "s" / "claude" / "CLAUDE.md").is_symlink() and install.record["artifact_id"] == "r1"
+
+
+def test_an_install_into_a_symlinked_directory_is_refused(tmp_path: Path) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "s").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    with pytest.raises(HarnessSyncError, match="is a symlink"):
+        install.install({"artifact_id": "r1", "files": {"claude/CLAUDE.md": "x\n"}, "run": {}, "synced": []})
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
 def test_a_sync_writes_no_file_for_the_files_it_sent_and_none_under_a_session(tmp_path: Path, monkeypatch) -> None:
     install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
     base = {"artifact_id": "r1", "files": {"claude/CLAUDE.md": "Be brief.\n"}, "run": {}, "synced": SYNCED}

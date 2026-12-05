@@ -402,13 +402,36 @@ class HarnessInstall:
         key = self.record.get("token") or NO_TOKEN_KEY
         return {path: text.replace(TOKEN_PLACEHOLDER, key) for path, text in manifest["files"].items()}
 
+    def target(self, path: str) -> Path:
+        """The file at ``path`` under the install; HarnessSyncError naming ``path`` when it could reach outside it.
+
+        ``path`` must be relative, with ``/`` between its parts and no part empty, ``.`` or ``..``. Neither the
+        install directory nor any part of ``path`` under it may be a symlink: a write or a removal then stays in the
+        directory, because nothing on the way to the file leads out of it.
+        """
+        parts = path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise HarnessSyncError(f"refused the install: {path!r} is not a relative path inside the install")
+        steps = [self.directory]
+        for part in parts:
+            steps.append(steps[-1] / part)
+        for step in steps:
+            if step.is_symlink():
+                raise HarnessSyncError(f"refused the install: {step} is a symlink, on the way to {path!r}")
+        return steps[-1]
+
     def differing(self, manifest: Mapping[str, Any]) -> list[str]:
         """The paths that installing ``manifest`` writes or removes, sorted: each of its files that the install lacks
-        or holds with other text, and each file of the previous install that it lacks and that is still there."""
+        or holds with other text, and each file of the previous install that it lacks and that is still there.
+
+        HarnessSyncError, before any file is read, when a path of ``manifest`` or of the previous install fails
+        ``target``.
+        """
         files = self.install_files(manifest)
-        paths = [path for path in self.record["files"] if path not in files and (self.directory / path).exists()]
+        targets = {path: self.target(path) for path in [*self.record["files"], *files]}
+        paths = [path for path in self.record["files"] if path not in files and targets[path].exists()]
         for path, text in files.items():
-            target = self.directory / path
+            target = targets[path]
             if not target.is_file() or target.read_text(encoding="utf-8", errors="replace") != text:
                 paths.append(path)
         return sorted(paths)
@@ -423,7 +446,7 @@ class HarnessInstall:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         for path in paths:
-            target = self.directory / path
+            target = self.target(path)
             if path in files:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(files[path], encoding="utf-8")
