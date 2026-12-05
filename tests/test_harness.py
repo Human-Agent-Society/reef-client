@@ -74,7 +74,7 @@ def test_an_install_writes_the_token_keeps_the_command_and_sees_an_edit(tmp_path
     assert install.changed() == ["claude/CLAUDE.md", "claude/memory/MEMORY.md"]
 
 
-@pytest.mark.parametrize("path", ["../outside/x", "{outside}/x", "", "claude/./x", "claude//x", "claude/"])
+@pytest.mark.parametrize("path", ["../outside/x", "{outside}/x", "", "claude/./x", "claude//x", "claude/", "a\0b"])
 def test_an_install_refuses_a_path_outside_the_install_and_writes_nothing(tmp_path: Path, path: str) -> None:
     install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
     path = path.format(outside=tmp_path / "outside")

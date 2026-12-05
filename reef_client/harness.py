@@ -405,19 +405,23 @@ class HarnessInstall:
     def target(self, path: str) -> Path:
         """The file at ``path`` under the install; HarnessSyncError naming ``path`` when it could reach outside it.
 
-        ``path`` must be relative, with ``/`` between its parts and no part empty, ``.`` or ``..``. Neither the
+        ``path`` must be relative, with ``/`` between its parts, no part empty, ``.`` or ``..``, and no NUL. Neither the
         install directory nor any part of ``path`` under it may be a symlink: a write or a removal then stays in the
         directory, because nothing on the way to the file leads out of it.
         """
         parts = path.split("/")
-        if any(part in ("", ".", "..") for part in parts):
-            raise HarnessSyncError(f"refused the install: {path!r} is not a relative path inside the install")
+        if "\0" in path or any(part in ("", ".", "..") for part in parts):
+            raise HarnessSyncError(
+                f"refused the install: {path!r} is not a relative path inside the install; connect again to reset it"
+            )
         steps = [self.directory]
         for part in parts:
             steps.append(steps[-1] / part)
         for step in steps:
             if step.is_symlink():
-                raise HarnessSyncError(f"refused the install: {step} is a symlink, on the way to {path!r}")
+                raise HarnessSyncError(
+                    f"refused the install: {step} is a symlink, on the way to {path!r}; remove the symlink"
+                )
         return steps[-1]
 
     def differing(self, manifest: Mapping[str, Any]) -> list[str]:
