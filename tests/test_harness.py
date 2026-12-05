@@ -74,6 +74,20 @@ def test_an_install_writes_the_token_keeps_the_command_and_sees_an_edit(tmp_path
     assert install.changed() == ["claude/CLAUDE.md", "claude/memory/MEMORY.md"]
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "text"), [("CLAUDE.md", "claude.md", "Be brief.\n"), ("claude.md", "CLAUDE.md", "Briefer.\n")]
+)
+def test_a_rename_in_case_alone_keeps_the_file(tmp_path: Path, old: str, new: str, text: str) -> None:
+    # On a case-insensitive filesystem, such as the macOS default, both names find one file; elsewhere the old goes.
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install({"artifact_id": "r1", "files": {f"claude/{old}": "Be brief.\n"}, "run": {}, "synced": []})
+    written = install.install({"artifact_id": "r2", "files": {f"claude/{new}": text}, "run": {}, "synced": []})
+    assert written == sorted([f"claude/{old}", f"claude/{new}"])
+    assert [path.name for path in (tmp_path / "s" / "claude").iterdir()] == [new]
+    assert (tmp_path / "s" / "claude" / new).read_text() == text
+    assert list(install.record["files"]) == [f"claude/{new}"]
+
+
 def test_a_sync_writes_no_file_for_the_files_it_sent_and_none_under_a_session(tmp_path: Path, monkeypatch) -> None:
     install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
     base = {"artifact_id": "r1", "files": {"claude/CLAUDE.md": "Be brief.\n"}, "run": {}, "synced": SYNCED}

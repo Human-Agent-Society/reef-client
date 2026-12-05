@@ -414,21 +414,23 @@ class HarnessInstall:
         return sorted(paths)
 
     def install(self, manifest: Mapping[str, Any]) -> list[str]:
-        """Write the ``differing`` paths of ``manifest`` and record it; those paths.
+        """Remove the paths that ``manifest`` drops, then write those that differ, and record it; those paths.
 
         Installing the artifact that the files already are writes no file and only moves the record.
         """
         files = self.install_files(manifest)
-        paths = self.differing(manifest)
+        removed = [path for path in self.differing(manifest) if path not in files]
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
-        for path in paths:
+        for path in removed:
+            (self.directory / path).unlink(missing_ok=True)
+        # Compare after the removals: on a case-insensitive filesystem a removed path, such as CLAUDE.md, can be the
+        # file of a path of the manifest, such as claude.md, which then needs writing again.
+        written = [path for path in self.differing(manifest) if path in files]
+        for path in written:
             target = self.directory / path
-            if path in files:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(files[path], encoding="utf-8")
-            else:
-                target.unlink(missing_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(files[path], encoding="utf-8")
         self.record.pop("release_id", None)
         self.record.update(
             artifact_id=manifest["artifact_id"],
@@ -437,7 +439,7 @@ class HarnessInstall:
             synced=manifest["synced"],
         )
         self.save()
-        return paths
+        return sorted([*removed, *written])
 
     def save(self) -> None:
         """Write the record, readable by this user alone: it holds the token."""
