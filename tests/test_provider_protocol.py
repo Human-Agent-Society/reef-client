@@ -118,6 +118,20 @@ def test_an_error_event_after_the_terminal_event_reaches_the_response_of_each_ap
     assert response["error"] == {"code": "server_error", "message": "busy", "sequence_number": 3}
 
 
+def test_a_chat_error_chunk_keeps_its_choices_and_usage() -> None:
+    # OpenRouter ends a stream that fails midway with a chunk that has both an error and a choice.
+    response = fold_stream(
+        [
+            chunk({"role": "assistant", "content": "hi"}),
+            {**chunk({"content": ""}, finish_reason="error"), "error": OVERLOADED, "usage": {"prompt_tokens": 3}},
+        ]
+    )
+
+    assert response is not None and response["error"] == OVERLOADED and response["usage"] == {"prompt_tokens": 3}
+    assert response["choices"][0]["message"]["content"] == "hi"
+    assert response["choices"][0]["finish_reason"] == "error"
+
+
 def test_a_stream_without_an_error_event_has_no_error() -> None:
     response = fold_stream([chunk({"role": "assistant", "content": "hi"}, finish_reason="stop")])
 

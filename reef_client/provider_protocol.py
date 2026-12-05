@@ -343,12 +343,15 @@ class StreamFold:
     - **Error events.** An event is an error event when its ``type`` is
       ``error`` (Anthropic Messages, OpenAI Responses) or it has a top-level
       ``error`` that is not null (the error chunk of a chat stream, which
-      vLLM and SGLang send on every route). The fold keeps the last one, and
-      folds nothing else from it. The response of a stream that gave nothing
-      else is that event. Any other response gets the top-level field
-      ``error``: the ``error`` of the event, or, when it has none, the event's
-      fields other than ``type``. A reader that sees ``error`` knows that
-      the stream failed, even after its terminal event.
+      vLLM and SGLang send on every route). The fold keeps the last one. An
+      event of type ``error`` folds nothing else. A chat chunk with an
+      ``error`` still folds as a chunk, so that its ``choices`` and
+      ``usage``, such as OpenRouter's ``finish_reason`` ``error``, stay. The
+      response of a stream that gave nothing else is the error event. Any
+      other response gets the top-level field ``error``: the ``error`` of
+      the event, or, when it has none, the event's fields other than
+      ``type``. A reader that sees ``error`` knows that the stream failed,
+      even after its terminal event.
     """
 
     def __init__(self) -> None:
@@ -379,7 +382,9 @@ class StreamFold:
         kind = event.get("type")
         if kind == "error" or event.get("error") is not None:
             self.error = dict(event)
-        elif isinstance(kind, str) and kind.startswith("response."):
+        if kind == "error":
+            return
+        if isinstance(kind, str) and kind.startswith("response."):
             self.add_responses_event(kind, event)
         elif kind in MESSAGE_EVENTS:
             self.add_message_event(kind, event)
