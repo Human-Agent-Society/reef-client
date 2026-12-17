@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -174,6 +175,29 @@ def test_serve_mode_forwards_to_the_path_of_its_upstream():
         assert Upstream.seen[-1][0] == "/prefix/v1/chat/completions?beta=true"
         [turn] = store.snapshot()
         assert (turn["path"], turn["status"], turn["response"]) == ("/v1/chat/completions?beta=true", 200, COMPLETION)
+    finally:
+        proxy.shutdown()
+        upstream.shutdown()
+
+
+class SlowStore(CaptureStore):
+    """A store that takes a moment to keep a turn, as a store with an observer does."""
+
+    def add(self, turn):
+        time.sleep(0.2)
+        super().add(turn)
+
+
+def test_a_capture_is_in_the_store_when_the_client_has_its_answer():
+    upstream = serve(Upstream)
+    store = SlowStore()
+    config = ServeConfig(upstream=f"http://127.0.0.1:{upstream.server_address[1]}/prefix", listen_port=0)
+    proxy = serve(build_handler(config, store))
+    try:
+        # A harness reads the captures when its agent returns: the last call must be there, buffered or streamed.
+        for count, stream in enumerate([False, True], start=1):
+            assert post(proxy.server_address[1], "/v1/chat/completions", {"model": "m", "stream": stream})[0] == 200
+            assert len(store.snapshot()) == count
     finally:
         proxy.shutdown()
         upstream.shutdown()
