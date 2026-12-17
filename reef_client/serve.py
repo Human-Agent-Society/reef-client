@@ -262,12 +262,18 @@ class Relay:
         *,
         client_stream: bool = False,
         include_usage: bool = False,
+        on_exchange: Callable[[Exchange], None] | None = None,
     ) -> Exchange:
         """Send ``body`` to ``url`` with ``headers``, relay the answer to the client, and return the exchange.
 
         ``url`` is the whole address of the upstream route, with its path and query. ``client_stream`` says that the
         client asked for a stream, and ``include_usage`` that it asked for the usage in it; both matter only when
         the upstream answers a buffered completion to such a client, which then gets it as a stream.
+
+        ``on_exchange`` gets the exchange of an upstream that answered, before the client gets the end of the
+        answer: the whole body of a buffered answer, or the last chunk of a stream. So a client that acts on its
+        answer finds what ``on_exchange`` kept, a capture for example. It is not called when the upstream did not
+        answer.
         """
         parsed = urlsplit(url)
         target = parsed.path or "/"
@@ -301,12 +307,17 @@ class Relay:
             return Exchange(502, None, None, time.monotonic() - started, error=message)
 
         try:
-            return self.relay(response, client_stream, include_usage, started)
+            return self.relay(response, client_stream, include_usage, started, on_exchange)
         finally:
             conn.close()
 
     def relay(
-        self, response: http.client.HTTPResponse, client_stream: bool, include_usage: bool, started: float
+        self,
+        response: http.client.HTTPResponse,
+        client_stream: bool,
+        include_usage: bool,
+        started: float,
+        on_exchange: Callable[[Exchange], None] | None,
     ) -> Exchange:
         response_headers = {key.lower(): value for key, value in response.getheaders()}
         receipt = response_headers.get(RECEIPT_HEADER)
@@ -314,10 +325,13 @@ class Relay:
         if "text/event-stream" in response_headers.get("content-type", ""):
             accumulator = self.relay_stream(response)
             receipt = accumulator.agent_record_id or receipt
-            self.write(b"0\r\n\r\n")
-            return Exchange(
+            exchange = Exchange(
                 response.status, accumulator.completion, receipt, time.monotonic() - started, response_headers
             )
+            if on_exchange is not None:
+                on_exchange(exchange)
+            self.write(b"0\r\n\r\n")
+            return exchange
 
         payload = response.read()
         completion: dict[str, Any] | None = None
@@ -330,6 +344,8 @@ class Relay:
         exchange = Exchange(
             response.status, completion, receipt, time.monotonic() - started, response_headers, payload
         )
+        if on_exchange is not None:
+            on_exchange(exchange)
 
         if self.sse_head_sent:
             # The head is committed: an upstream failure becomes an error
@@ -549,27 +565,32 @@ def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequ
             if forward_body is not None:
                 headers["Content-Length"] = str(len(forward_body))
 
-            exchange = Relay(self, timeout_s=config.timeout_s).forward(
+            def capture(exchange: Exchange) -> None:
+                # The capture is in the store before the agent has its whole answer: a harness that reads the
+                # captures when its agent returns finds the last call.
+                if urlsplit(forward_path).path in config.capture_paths and body_json is not None:
+                    store.add(
+                        CapturedTurn(
+                            session_id=stamped,
+                            path=forward_path,
+                            status=exchange.status,
+                            request=body_json,
+                            response=exchange.response,
+                            receipt=exchange.receipt,
+                            client_stream=client_stream,
+                            duration_s=exchange.duration_s,
+                        )
+                    )
+
+            Relay(self, timeout_s=config.timeout_s).forward(
                 self.command,
                 upstream_root + forward_path,
                 forward_body,
                 headers,
                 client_stream=client_stream,
                 include_usage=include_usage,
+                on_exchange=capture,
             )
-            if exchange.error is None and urlsplit(forward_path).path in config.capture_paths and body_json is not None:
-                store.add(
-                    CapturedTurn(
-                        session_id=stamped,
-                        path=forward_path,
-                        status=exchange.status,
-                        request=body_json,
-                        response=exchange.response,
-                        receipt=exchange.receipt,
-                        client_stream=client_stream,
-                        duration_s=exchange.duration_s,
-                    )
-                )
 
     return Handler
 
