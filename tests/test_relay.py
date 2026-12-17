@@ -50,6 +50,8 @@ class Upstream(BaseHTTPRequestHandler):
             self.answer(404, "application/json", b'{"error": {"message": "no such route"}}')
         elif request.get("model") == "busy":
             self.answer(429, "application/json", b'{"error": {"message": "slow down"}}')
+        elif request.get("model") == "refused":
+            self.answer(429, "application/json", b'"rate limited"')
         elif request.get("stream"):
             events = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in CHUNKS) + "data: [DONE]\n\n"
             self.answer(200, "text/event-stream", events.encode())
@@ -175,6 +177,10 @@ def test_serve_mode_forwards_to_the_path_of_its_upstream():
         assert Upstream.seen[-1][0] == "/prefix/v1/chat/completions?beta=true"
         [turn] = store.snapshot()
         assert (turn["path"], turn["status"], turn["response"]) == ("/v1/chat/completions?beta=true", 200, COMPLETION)
+        # A failed call keeps its body, also when the JSON is no object.
+        status, _, body = post(proxy.server_address[1], "/v1/chat/completions", {"model": "refused"})
+        assert (status, body) == (429, b'"rate limited"')
+        assert store.snapshot()[-1]["response"] == "rate limited"
     finally:
         proxy.shutdown()
         upstream.shutdown()

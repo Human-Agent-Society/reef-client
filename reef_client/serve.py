@@ -150,15 +150,16 @@ class Exchange:
     """One forwarded call and what the upstream answered.
 
     ``status`` is the upstream's HTTP status, or 502 when the upstream did not answer; ``error`` then says why, and
-    is None otherwise. ``response`` is the JSON body of a buffered answer, or the answer that a stream adds up to
-    (``SSEAccumulator``); None for a body that is not JSON. ``body`` is the raw body of a buffered answer, and empty
+    is None otherwise. ``response`` is the JSON value of a buffered answer, an object or another value such
+    as the string of a refusal, or the answer that a stream adds up to (``SSEAccumulator``); None for a body that is
+    not JSON. ``body`` is the raw body of a buffered answer, and empty
     for a stream. ``receipt`` is the upstream's ``RECEIPT_HEADER``, from the header or from the stream. ``headers``
     are the upstream's response headers with lower-case names. ``duration_s`` is the time from the request to the
     end of the answer.
     """
 
     status: int
-    response: dict[str, Any] | None
+    response: Any
     receipt: str | None
     duration_s: float
     headers: dict[str, str] = field(default_factory=dict)
@@ -338,8 +339,6 @@ class Relay:
         try:
             completion = json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            completion = None
-        if not isinstance(completion, dict):
             completion = None
         exchange = Exchange(
             response.status, completion, receipt, time.monotonic() - started, response_headers, payload
