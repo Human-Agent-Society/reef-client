@@ -35,6 +35,7 @@ class FakeRounds:
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any]] = []
+        self.sets: list[Any] = []
         self.state: dict[str, Any] = {}
         self.records = [
             {"sequence": number, "agent_record_id": f"r{number}", "request_type": "report", "score": number % 2}
@@ -59,7 +60,9 @@ class FakeRounds:
                 self.state.pop(key, None)
             return 200, {"key": key, "value": self.state.get(key)}
         if (method, path) == ("POST", "/sets"):
-            return 200, {"set": "set-1", "records": len(body["records"]), "trajectory_count": len(body["records"])}
+            self.sets.append(body)
+            made = {"set": "set-1", "records": len(body["records"]), "trajectory_count": len(body["records"])}
+            return 200, {**made, "skipped": ["r3"] if "samples" in body else []}
         if (method, path) == ("POST", "/train"):
             return 200, {"request_id": "recipe:round:x:t"}
         if (method, path) == ("GET", "/train/t"):
@@ -186,3 +189,22 @@ def test_a_script_outside_a_round_is_told_what_is_missing(monkeypatch) -> None:
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(RuntimeError, match="REEF_RECIPE_API_URL, REEF_RECIPE_TOKEN, REEF_ROUND_FILE"):
         Reef.from_env()
+
+
+def test_a_built_in_samples_class_makes_the_samples_of_the_reports(rounds) -> None:
+    fake, reef = rounds
+    made = reef.register_set(
+        ["r1", "r3"],
+        key="k",
+        samples="reef.plugins.samples:DemonstrationSamples",
+        samples_config={"max_teacher_tokens": 2048},
+        report="reef.plugins.samples:TeacherContextReport",
+    )
+    assert made.skipped == ("r3",)
+    assert fake.sets[-1]["samples"] == {
+        "class": "reef.plugins.samples:DemonstrationSamples",
+        "config": {"max_teacher_tokens": 2048},
+        "report": "reef.plugins.samples:TeacherContextReport",
+    }
+    with pytest.raises(ValueError, match="go with samples"):
+        reef.register_set(["r1"], key="k", report="reef.plugins.samples:TeacherContextReport")
