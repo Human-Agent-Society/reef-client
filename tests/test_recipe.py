@@ -212,6 +212,27 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_reports(rounds) -> No
         reef.register_set(["r1"], key="k", report="reef.plugins.samples:TeacherContextReport")
 
 
+def test_a_built_in_job_data_class_makes_one_job_of_the_samples(rounds) -> None:
+    fake, reef = rounds
+    reef.register_set(
+        ["r1", "r3"],
+        key="k",
+        samples="reef.plugins.samples:GridSamples",
+        samples_config={"groups_per_step": 1, "rollouts_per_group": 2},
+        report="reef.plugins.samples:GridRolloutReport",
+        jobs="reef.plugins.samples:SiblingDemonstrationJobData",
+        jobs_config={"success_reward_threshold": 0.5},
+    )
+    assert fake.sets[-1]["jobs"] == {
+        "class": "reef.plugins.samples:SiblingDemonstrationJobData",
+        "config": {"success_reward_threshold": 0.5},
+    }
+    with pytest.raises(ValueError, match="go with samples"):
+        reef.register_set(["r1"], key="k", jobs="reef.plugins.samples:SiblingDemonstrationJobData")
+    with pytest.raises(ValueError, match="goes with jobs"):
+        reef.register_set(["r1"], key="k", samples="reef.plugins.samples:GridSamples", jobs_config={})
+
+
 def test_a_round_waits_for_records_after_its_own_cursor(rounds) -> None:
     fake, reef = rounds
     reef.resume_when(new_records=3, after_sequence=41, request_type="report")
