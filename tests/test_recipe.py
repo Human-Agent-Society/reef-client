@@ -243,3 +243,13 @@ def test_a_record_with_a_reward_names_it_for_its_trajectories(rounds) -> None:
     fake, reef = rounds
     reef.register_set([{"agent_record_id": "i1", "reward": -1.0}, "i2"], key="k")
     assert fake.sets[-1]["records"] == [{"record": "i1", "reward": -1.0}, "i2"]
+
+
+def test_a_record_with_teacher_candidates_names_them_for_its_trajectories(rounds) -> None:
+    fake, reef = rounds
+    teachers = [
+        {"hint": "Add units.", "messages": [{"role": "user", "content": "2+2? Add units."}]},
+        {"hint": "", "messages": None},
+    ]
+    reef.register_set([{"agent_record_id": "i1", "teachers": teachers, "reward": 1.0}], key="k")
+    assert fake.sets[-1]["records"] == [{"record": "i1", "teachers": teachers, "reward": 1.0}]
