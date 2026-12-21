@@ -237,3 +237,9 @@ def test_a_round_waits_for_records_after_its_own_cursor(rounds) -> None:
     assert fake.resumes[-1] == {"new_records": 3, "after_sequence": 41, "request_type": "report"}
     with pytest.raises(ValueError, match="go with new_records"):
         reef.resume_when(at=5, after_sequence=41)
+
+
+def test_a_record_with_a_reward_names_it_for_its_trajectories(rounds) -> None:
+    fake, reef = rounds
+    reef.register_set([{"agent_record_id": "i1", "reward": -1.0}, "i2"], key="k")
+    assert fake.sets[-1]["records"] == [{"record": "i1", "reward": -1.0}, "i2"]
