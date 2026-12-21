@@ -350,9 +350,23 @@ class Reef:
         serves; with tests, the one that they activate."""
         return self.request("POST", "/propose", {"artifact_id": artifact_id})
 
-    def resume_when(self, *, new_records: int | None = None, at: float | None = None, done: str | None = None) -> None:
-        """Open the next round only once ``new_records`` records came after now, at the Unix time ``at``, or once the
-        training of the ``train`` key ``done`` ended. Give exactly one."""
+    def resume_when(
+        self,
+        *,
+        new_records: int | None = None,
+        at: float | None = None,
+        done: str | None = None,
+        after_sequence: int | None = None,
+        request_type: str | None = None,
+    ) -> None:
+        """Open the next round only once ``new_records`` records came, at the Unix time ``at``, or once the training
+        of the ``train`` key ``done`` ended. Give exactly one.
+
+        ``new_records`` counts the records after ``after_sequence``, such as the script's own cursor in its state, or
+        after the scenario's newest record now. With ``request_type``, such as ``"report"``, only the records of that
+        type that the scenario keeps count. A cursor makes the condition exact: a round that read some reports and
+        waits for the rest names the sequence of the last report it used.
+        """
         given = {
             name: value
             for name, value in (("new_records", new_records), ("at", at), ("done", done))
@@ -360,6 +374,12 @@ class Reef:
         }
         if len(given) != 1:
             raise ValueError("resume_when takes exactly one of new_records, at and done")
+        if new_records is None and (after_sequence is not None or request_type is not None):
+            raise ValueError("after_sequence and request_type go with new_records")
+        if after_sequence is not None:
+            given["after_sequence"] = after_sequence
+        if request_type is not None:
+            given["request_type"] = request_type
         self.request("POST", "/resume", given)
 
     def finish(self, reason: str) -> None:
