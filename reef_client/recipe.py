@@ -110,11 +110,12 @@ class RoundContext:
 @dataclass(frozen=True)
 class TrajectorySet:
     """A trajectory set that ``register_set`` wrote: its ``name``, which ``train`` takes, the number of records it
-    named and the number of trajectories it holds."""
+    named, the number of trajectories it holds, and the reports of which a samples class made no sample."""
 
     name: str
     records: int
     trajectory_count: int
+    skipped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -263,16 +264,39 @@ class Reef:
         return self.request("GET", f"/records/{quote(record_id)}")
 
     def register_set(
-        self, records: Sequence[str | Mapping[str, Any]], *, key: str, title: str | None = None
+        self,
+        records: Sequence[str | Mapping[str, Any]],
+        *,
+        key: str,
+        title: str | None = None,
+        samples: str | None = None,
+        samples_config: Mapping[str, Any] | None = None,
+        report: str | None = None,
     ) -> TrajectorySet:
         """Write the trajectories of ``records`` (record IDs, or records as ``records`` gives them) as a new trajectory
-        set. A report gives the trajectory of each call that it references, with its score as the reward."""
+        set. A report gives the trajectory of each call that it references, with its score as the reward.
+
+        With ``samples``, a built-in samples class of Reef, such as ``reef.plugins.samples:DemonstrationSamples``,
+        makes the samples of each report, with ``samples_config`` as its settings and ``report`` as the report type,
+        such as ``reef.plugins.samples:TeacherContextReport``: every record is then a report.
+        """
         ids = [item if isinstance(item, str) else str(item["agent_record_id"]) for item in records]
         body: dict[str, Any] = {"key": key, "records": ids}
         if title is not None:
             body["title"] = title
+        if samples is not None:
+            body["samples"] = {"class": samples, "config": dict(samples_config or {})}
+            if report is not None:
+                body["samples"]["report"] = report
+        elif samples_config is not None or report is not None:
+            raise ValueError("samples_config and report go with samples")
         made = self.request("POST", "/sets", body)
-        return TrajectorySet(str(made["set"]), int(made["records"]), int(made["trajectory_count"]))
+        return TrajectorySet(
+            str(made["set"]),
+            int(made["records"]),
+            int(made["trajectory_count"]),
+            tuple(made.get("skipped", ())),
+        )
 
     def train(
         self,
