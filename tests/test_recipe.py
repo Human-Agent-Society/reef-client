@@ -218,25 +218,17 @@ def test_a_record_with_a_group_puts_its_trajectories_in_the_group(rounds) -> Non
     assert fake.sets[-1]["records"] == [{"record": "r1", "group": "g0"}, "r3", "r4"]
 
 
-def test_a_built_in_job_data_class_makes_one_job_of_the_samples(rounds) -> None:
+def test_a_record_with_a_teacher_and_a_weight_names_them_for_its_trajectories(rounds) -> None:
     fake, reef = rounds
+    teacher = {"messages": [{"role": "user", "content": "2+2? Correct solution: 4"}]}
     reef.register_set(
-        ["r1", "r3"],
+        [{"agent_record_id": "r1", "teacher": teacher, "weight": 1.0}, {"agent_record_id": "r3", "weight": 0.0}],
         key="k",
-        samples="reef.plugins.samples:GridSamples",
-        samples_config={"groups_per_step": 1, "rollouts_per_group": 2},
-        report="reef.plugins.samples:GridRolloutReport",
-        jobs="reef.plugins.samples:SiblingDemonstrationJobData",
-        jobs_config={"success_reward_threshold": 0.5},
     )
-    assert fake.sets[-1]["jobs"] == {
-        "class": "reef.plugins.samples:SiblingDemonstrationJobData",
-        "config": {"success_reward_threshold": 0.5},
-    }
-    with pytest.raises(ValueError, match="go with samples"):
-        reef.register_set(["r1"], key="k", jobs="reef.plugins.samples:SiblingDemonstrationJobData")
-    with pytest.raises(ValueError, match="goes with jobs"):
-        reef.register_set(["r1"], key="k", samples="reef.plugins.samples:GridSamples", jobs_config={})
+    assert fake.sets[-1]["records"] == [
+        {"record": "r1", "teacher": teacher, "weight": 1.0},
+        {"record": "r3", "weight": 0.0},
+    ]
 
 
 def test_a_round_waits_for_records_after_its_own_cursor(rounds) -> None:

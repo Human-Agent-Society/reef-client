@@ -107,6 +107,10 @@ class RoundContext:
         )
 
 
+#: What a record of ``register_set`` may name for each of its trajectories besides its ID.
+RECORD_CHOICES = ("group", "teacher", "weight")
+
+
 @dataclass(frozen=True)
 class TrajectorySet:
     """A trajectory set that ``register_set`` wrote: its ``name``, which ``train`` takes, the number of records it
@@ -273,28 +277,29 @@ class Reef:
         samples: str | None = None,
         samples_config: Mapping[str, Any] | None = None,
         report: str | None = None,
-        jobs: str | None = None,
-        jobs_config: Mapping[str, Any] | None = None,
     ) -> TrajectorySet:
         """Write the trajectories of ``records`` (record IDs, or records as ``records`` gives them) as a new trajectory
-        set. A report gives the trajectory of each call that it references, with its score as the reward. A record
-        given as a mapping with a ``group`` puts its trajectories in that group, such as the comparison set of a
-        grouped algorithm; ``{"agent_record_id": ..., "group": ...}`` is such a mapping.
+        set. A report gives the trajectory of each call that it references, with its score as the reward.
+
+        A record given as a mapping may also name, for each of its trajectories: ``group``, its group, such as the
+        comparison set of a grouped algorithm; ``teacher``, the request that a distillation teacher reads before the
+        student's reply (``{"messages": [...], "tools": [...], "max_prompt_tokens": 0, "max_tokens": 0}``, only
+        ``messages`` required); and ``weight``, the sample's weight in a distillation loss. For example
+        ``{**row, "teacher": {"messages": messages}, "weight": 1.0}`` for a row of ``records``.
 
         With ``samples``, a built-in samples class of Reef, such as ``reef.plugins.samples:DemonstrationSamples``,
         makes the samples of each report, with ``samples_config`` as its settings and ``report`` as the report type,
-        such as ``reef.plugins.samples:TeacherContextReport``: every record is then a report. With ``jobs`` too, a
-        built-in job data class of Reef, such as ``reef.plugins.samples:SiblingDemonstrationJobData``, makes one job's
-        data of all the samples, with ``jobs_config`` as its settings: the set holds the samples that it returns.
+        such as ``reef.plugins.samples:TeacherContextReport``: every record is then a report.
         """
-        listed: list[str | dict[str, str]] = []
+        listed: list[str | dict[str, Any]] = []
         for item in records:
             if isinstance(item, str):
                 listed.append(item)
-            elif item.get("group") is None:
-                listed.append(str(item["agent_record_id"]))
-            else:
-                listed.append({"record": str(item["agent_record_id"]), "group": str(item["group"])})
+                continue
+            chosen = {name: item[name] for name in RECORD_CHOICES if item.get(name) is not None}
+            listed.append(
+                {"record": str(item["agent_record_id"]), **chosen} if chosen else str(item["agent_record_id"])
+            )
         body: dict[str, Any] = {"key": key, "records": listed}
         if title is not None:
             body["title"] = title
@@ -302,12 +307,8 @@ class Reef:
             body["samples"] = {"class": samples, "config": dict(samples_config or {})}
             if report is not None:
                 body["samples"]["report"] = report
-        elif samples_config is not None or report is not None or jobs is not None:
-            raise ValueError("samples_config, report and jobs go with samples")
-        if jobs is not None:
-            body["jobs"] = {"class": jobs, "config": dict(jobs_config or {})}
-        elif jobs_config is not None:
-            raise ValueError("jobs_config goes with jobs")
+        elif samples_config is not None or report is not None:
+            raise ValueError("samples_config and report go with samples")
         made = self.request("POST", "/sets", body)
         return TrajectorySet(
             str(made["set"]),
