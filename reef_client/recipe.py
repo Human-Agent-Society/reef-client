@@ -108,7 +108,7 @@ class RoundContext:
 
 
 #: What a record of ``register_set`` may name for each of its trajectories besides its ID.
-RECORD_CHOICES = ("group", "teacher", "weight", "reward")
+RECORD_CHOICES = ("group", "teacher", "teachers", "weight", "reward")
 
 
 @dataclass(frozen=True)
@@ -284,8 +284,10 @@ class Reef:
         A record given as a mapping may also name, for each of its trajectories: ``group``, its group, such as the
         comparison set of a grouped algorithm; ``teacher``, the request that a distillation teacher reads before the
         student's reply (``{"messages": [...], "tools": [...], "max_prompt_tokens": 0, "max_tokens": 0}``, only
-        ``messages`` required); ``weight``, the sample's weight in a distillation loss; and ``reward``, the
-        trajectory's reward in place of a report's score, such as a score that the script judged itself. For example
+        ``messages`` required); ``teachers``, a list of teacher candidates for a teacher that reads one of several
+        prompts, each ``{"hint": ..., "messages": [...] or None, ...}``; ``weight``, the sample's weight in a
+        distillation loss; and ``reward``, the trajectory's reward in place of a report's score, such as a score that
+        the script judged itself. For example
         ``{**row, "teacher": {"messages": messages}, "weight": 1.0}`` for a row of ``records``.
 
         With ``samples``, a built-in samples class of Reef, such as ``reef.plugins.samples:DemonstrationSamples``,
