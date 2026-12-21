@@ -277,7 +277,9 @@ class Reef:
         jobs_config: Mapping[str, Any] | None = None,
     ) -> TrajectorySet:
         """Write the trajectories of ``records`` (record IDs, or records as ``records`` gives them) as a new trajectory
-        set. A report gives the trajectory of each call that it references, with its score as the reward.
+        set. A report gives the trajectory of each call that it references, with its score as the reward. A record
+        given as a mapping with a ``group`` puts its trajectories in that group, such as the comparison set of a
+        grouped algorithm; ``{"agent_record_id": ..., "group": ...}`` is such a mapping.
 
         With ``samples``, a built-in samples class of Reef, such as ``reef.plugins.samples:DemonstrationSamples``,
         makes the samples of each report, with ``samples_config`` as its settings and ``report`` as the report type,
@@ -285,8 +287,15 @@ class Reef:
         built-in job data class of Reef, such as ``reef.plugins.samples:SiblingDemonstrationJobData``, makes one job's
         data of all the samples, with ``jobs_config`` as its settings: the set holds the samples that it returns.
         """
-        ids = [item if isinstance(item, str) else str(item["agent_record_id"]) for item in records]
-        body: dict[str, Any] = {"key": key, "records": ids}
+        listed: list[str | dict[str, str]] = []
+        for item in records:
+            if isinstance(item, str):
+                listed.append(item)
+            elif item.get("group") is None:
+                listed.append(str(item["agent_record_id"]))
+            else:
+                listed.append({"record": str(item["agent_record_id"]), "group": str(item["group"])})
+        body: dict[str, Any] = {"key": key, "records": listed}
         if title is not None:
             body["title"] = title
         if samples is not None:

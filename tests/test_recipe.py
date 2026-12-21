@@ -212,6 +212,12 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_reports(rounds) -> No
         reef.register_set(["r1"], key="k", report="reef.plugins.samples:TeacherContextReport")
 
 
+def test_a_record_with_a_group_puts_its_trajectories_in_the_group(rounds) -> None:
+    fake, reef = rounds
+    reef.register_set([{"agent_record_id": "r1", "group": "g0"}, {"agent_record_id": "r3"}, "r4"], key="k")
+    assert fake.sets[-1]["records"] == [{"record": "r1", "group": "g0"}, "r3", "r4"]
+
+
 def test_a_built_in_job_data_class_makes_one_job_of_the_samples(rounds) -> None:
     fake, reef = rounds
     reef.register_set(
