@@ -26,6 +26,14 @@ import package is the inner [`reef_client/`](reef_client) directory:
   step runs, Reef refuses the send, and the change waits for the next `run`
   or `sync`. In a split deployment, give the harness service with
   `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control.
+- [`recipe.py`](reef_client/recipe.py) is the helper of a recipe's scripts
+  (`from reef_client.recipe import Reef`): `Reef.from_env()` reads the round
+  that Reef runs the script in, and its methods call the round routes with the
+  round token: read the scenario's records, register some as a trajectory set,
+  train on it, wait for the job and propose its artifact, keep state across
+  rounds, set when the next round opens or finish the run, and, in the tests,
+  write the decision that Harbor reads (`Reef.decide`). Install it in the
+  recipe's image with `pip install reef-client`.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
 - [`provider_protocol.py`](reef_client/provider_protocol.py) holds the
