@@ -36,6 +36,7 @@ class FakeRounds:
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any]] = []
         self.sets: list[Any] = []
+        self.resumes: list[Any] = []
         self.state: dict[str, Any] = {}
         self.records = [
             {"sequence": number, "agent_record_id": f"r{number}", "request_type": "report", "score": number % 2}
@@ -70,6 +71,7 @@ class FakeRounds:
         if (method, path) == ("POST", "/propose"):
             return 200, {"candidates": [body["artifact_id"]]}
         if (method, path) in (("POST", "/resume"), ("POST", "/finish")):
+            self.resumes.append(body)
             return 200, {}
         return 409, {"error": "the run used the key 'k' for another register_set request", "code": "action_conflict"}
 
@@ -208,3 +210,11 @@ def test_a_built_in_samples_class_makes_the_samples_of_the_reports(rounds) -> No
     }
     with pytest.raises(ValueError, match="go with samples"):
         reef.register_set(["r1"], key="k", report="reef.plugins.samples:TeacherContextReport")
+
+
+def test_a_round_waits_for_records_after_its_own_cursor(rounds) -> None:
+    fake, reef = rounds
+    reef.resume_when(new_records=3, after_sequence=41, request_type="report")
+    assert fake.resumes[-1] == {"new_records": 3, "after_sequence": 41, "request_type": "report"}
+    with pytest.raises(ValueError, match="go with new_records"):
+        reef.resume_when(at=5, after_sequence=41)
