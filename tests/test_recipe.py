@@ -530,6 +530,17 @@ def test_an_evaluation_sends_what_the_script_names_and_a_wait_ends_in_time(round
         "max_concurrent_rollouts": 2,
         "max_failed_fraction": 0.0,
     }
+    options = {"max_turns": 8, "enable_summarize": False}
+    reef.evaluate(key="e", model="active", harness="terminus-2", harness_kwargs=options, benchmark="b")
+    assert fake.evaluations[-1] == {
+        "key": "e",
+        "model": "active",
+        "harness": {"name": "terminus-2", "kwargs": options},
+        "benchmark": "b",
+        "rollouts_per_task": 1,
+    }
+    with pytest.raises(ValueError, match="harness_kwargs goes with harness"):
+        reef.evaluate(key="e", harness_kwargs=options)
     with pytest.raises(TimeoutError, match="the evaluation 'e' is running"):
         reef.wait_evaluation("e", timeout_s=0.02, poll_s=0.01)
     with pytest.raises(TimeoutError, match="the training 't' is queued"):

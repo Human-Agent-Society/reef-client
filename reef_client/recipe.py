@@ -541,6 +541,7 @@ class Reef:
         artifact_id: str | None = None,
         component: str | None = None,
         harness: str | None = None,
+        harness_kwargs: Mapping[str, Any] | None = None,
         model: str | None = None,
         benchmark: str | TaskSet | None = None,
         collection: str | None = None,
@@ -549,21 +550,29 @@ class Reef:
         max_concurrent_rollouts: int | None = None,
         max_failed_fraction: float | None = None,
     ) -> Evaluation:
-        """Start an evaluation of ``artifact_id`` and return it at once; ``evaluation`` and ``wait_evaluation`` read
-        where it stands. It never activates an artifact: only the round's decision does.
+        """Start an evaluation and return it at once; ``evaluation`` and ``wait_evaluation`` read where it stands. It
+        never activates an artifact: only the round's decision does.
 
         ``harness`` names the agent: ``terminus-2``, or ``oracle`` or ``nop``, which check the tasks and need no
-        artifact. A harness artifact takes ``model="active"`` in place of it. ``benchmark`` names the tasks, or is a
+        artifact. ``harness_kwargs`` sets the options of ``terminus-2``: ``max_turns``, ``temperature`` and
+        ``enable_summarize``, and no others. ``terminus-2`` runs on the model of ``artifact_id``, or without one on the
+        model that the scenario serves (``model="active"``). A harness artifact takes ``model="active"`` in place of
+        ``harness``. ``benchmark`` names the tasks, or is a
         ``TaskSet``; ``task_names`` picks some of them by item ID. ``src`` must name a benchmark, and reach each task of
         it: no held-out one. The tests may also name a ``collection``, or nothing for the scenario's ``eval`` split.
 
         The keys of ``src`` and of the tests are separate, and also those of ``train``.
         """
+        agent: dict[str, Any] | None = None if harness is None else {"name": harness}
+        if harness_kwargs is not None:
+            if agent is None:
+                raise ValueError("harness_kwargs goes with harness")
+            agent["kwargs"] = dict(harness_kwargs)
         body: dict[str, Any] = {"key": key, "rollouts_per_task": rollouts_per_task}
         for name, value in (
             ("artifact_id", artifact_id),
             ("component", component),
-            ("harness", None if harness is None else {"name": harness}),
+            ("harness", agent),
             ("model", model),
             ("benchmark", benchmark.name if isinstance(benchmark, TaskSet) else benchmark),
             ("collection", collection),
