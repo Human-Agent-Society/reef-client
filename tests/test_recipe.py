@@ -79,7 +79,7 @@ class FakeRounds:
         if method == "GET" and path.startswith("/sets/"):
             if not any(body["key"] == urllib.parse.unquote(path.removeprefix("/sets/")) for body in self.sets):
                 return 404, {"error": {"code": "not_found", "message": "no set"}}
-            return 200, {"set": "set-1", "records": 2, "trajectory_count": 1, "skipped": ["gone"]}
+            return 200, {"set": "set-1", "records": 2, "trajectory_count": 2, "skipped": ["gone"]}
         if (method, path) == ("POST", "/tasks"):
             self.task_sets.append(body)
             return 200, {"set": "bench-1", "tasks": {name: f"id-{name}" for name in body.get("tasks", ["one"])}}
