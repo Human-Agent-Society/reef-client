@@ -49,6 +49,7 @@ class FakeRounds:
         self.archives: dict[str, bytes] = {}
         self.evaluations: list[Any] = []
         self.evaluation_states = ["finished"]
+        self.evaluation_model = {"model": "base", "model_artifact_id": "weights-1"}
         self.state: dict[str, Any] = {}
         self.records = [
             {"sequence": number, "agent_record_id": f"r{number}", "request_type": "report", "score": number % 2}
@@ -108,6 +109,7 @@ class FakeRounds:
             values = {
                 "error": "it was cancelled" if state == "failed" else None,
                 "mean_score": 1.0 if state == "finished" else None,
+                **self.evaluation_model,
                 "next": after + limit if after + limit < 3 else None,
             }
             return 200, {"evaluation_id": "eval-1", "state": state, "tasks": tasks, **values}
@@ -490,11 +492,19 @@ def test_a_script_evaluates_waits_and_reads_every_task_once(rounds) -> None:
     ]
     done = reef.wait_evaluation("e", poll_s=0.01)
     assert (done.state, done.ended, done.error, done.mean_score) == ("finished", True, None, 1.0)
+    assert (done.model, done.model_artifact_id) == ("base", "weights-1")
     # The state alone needs one task of each read, not every page.
     assert reads_of(fake) == ["limit=1"] * 4
     assert [task["task"] for task in done.tasks] == ["id-0", "id-1", "id-2"]
     assert done.tasks[2]["rollouts"][0]["score"] == 1.0
     assert reads_of(fake)[4:] == ["after=0", "after=2"]
+
+
+def test_an_older_reef_names_no_model_of_an_evaluation(rounds) -> None:
+    fake, reef = rounds
+    fake.evaluation_states, fake.evaluation_model = ["finished"], {}
+    read = reef.evaluation("e")
+    assert (read.model, read.model_artifact_id) == (None, None)
 
 
 def test_the_tests_read_the_evaluation_of_src(rounds) -> None:

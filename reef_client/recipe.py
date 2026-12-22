@@ -218,7 +218,10 @@ class Evaluation:
     Values: ``key`` is the ``evaluate`` key and ``script`` the script that started it, or None for the one that reads.
     ``evaluation_id`` is its ID in the scenario. ``state`` is ``queued``, ``running``, ``finished`` or ``failed``;
     ``error`` says why it failed. ``mean_score`` is the mean of the rollouts that have a score: None until the evaluation finished, and
-    when every rollout failed. ``tasks`` reads the tasks through ``reef``.
+    when every rollout failed. ``model_artifact_id`` is the artifact with the weights that answer the evaluation, and
+    ``model`` the name of the served model that it calls. ``model_artifact_id`` is None for a provider's model, both are
+    None for ``oracle`` and ``nop``, and an older Reef gives neither. The same weights can get another name when an
+    engine starts again. ``tasks`` reads the tasks through ``reef``.
     """
 
     reef: Reef = field(repr=False, compare=False)
@@ -228,6 +231,8 @@ class Evaluation:
     error: str | None = None
     mean_score: float | None = None
     script: str | None = None
+    model: str | None = None
+    model_artifact_id: str | None = None
 
     @property
     def ended(self) -> bool:
@@ -554,8 +559,9 @@ class Reef:
         never activates an artifact: only the round's decision does.
 
         ``harness`` names the agent: ``terminus-2``, or ``oracle`` or ``nop``, which check the tasks and need no
-        artifact. ``harness_kwargs`` sets the options of ``terminus-2``: ``max_turns``, ``temperature`` and
-        ``enable_summarize``, and no others. ``terminus-2`` runs on the model of ``artifact_id``, or without one on the
+        artifact. ``harness_kwargs`` sets the options of ``terminus-2``, those of Reef's page on evaluations and no
+        others: ``max_turns``, ``temperature``, ``max_reply_tokens``, ``enable_thinking``, ``enable_summarize`` and
+        ``score_full_context``. ``terminus-2`` runs on the model of ``artifact_id``, or without one on the
         model that the scenario serves (``model="active"``). A harness artifact takes ``model="active"`` in place of
         ``harness``. ``benchmark`` names the tasks, or is a
         ``TaskSet``; ``task_names`` picks some of them by item ID. ``src`` must name a benchmark, and reach each task of
@@ -598,6 +604,8 @@ class Reef:
             error=value["error"],
             mean_score=value["mean_score"],
             script=script,
+            model=value.get("model"),
+            model_artifact_id=value.get("model_artifact_id"),
         )
 
     def wait_evaluation(
