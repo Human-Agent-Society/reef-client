@@ -15,9 +15,9 @@ gives each script four environment variables:
 
 ``Reef.from_env()`` reads them. A ``src`` script reads records, registers a trajectory set of the ones it picks, or the
 tasks that it made, trains on it and proposes the new artifact, or imports edited files of a harness as one; either
-script sets when the next round opens or finishes the run; the tests decide (``Reef.decide``). Each action takes a
-``key``: the same key with the same request finds what the first call wrote, also in a later attempt or round, so a
-script that runs again repeats its calls safely.
+script evaluates an artifact, and sets when the next round opens or finishes the run; the tests decide
+(``Reef.decide``). Each action takes a ``key``: the same key with the same request finds what the first call wrote, also
+in a later attempt or round, so a script that runs again repeats its calls safely.
 
 The module is standard library only, like the rest of ``reef_client``.
 """
@@ -37,10 +37,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TypeVar
 
 from reef_client.client import ReefClientError
 
@@ -126,7 +127,7 @@ RECORD_CHOICES = ("calls", "group", "teacher", "teachers", "weight", "reward")
 class TrajectorySet:
     """A trajectory set that ``register_set`` wrote: its ``name``, which ``train`` takes, the number of records it
     named, the number of trajectories it holds, and ``skipped``, the records that gave no trajectory: a record that
-    Reef no longer keeps, or a report that the report type or the samples class refuses."""
+    Reef no longer keeps, or one of whose calls it no longer keeps."""
 
     name: str
     records: int
@@ -136,8 +137,9 @@ class TrajectorySet:
 
 @dataclass(frozen=True)
 class TaskSet:
-    """A benchmark that ``register_tasks`` wrote: its ``name``, which ``tasks`` reads and ``train`` takes, and the item
-    ID of each of its tasks, by the name of the task's directory, or by the ID for a task that was given by its ID."""
+    """A benchmark that ``register_tasks`` wrote: its ``name``, which ``tasks`` reads and ``train`` and ``evaluate``
+    take, and the item ID of each of its tasks, by the name of the task's directory, or by the ID for a task that was
+    given by its ID."""
 
     name: str
     tasks: dict[str, str]
@@ -207,6 +209,43 @@ class Training:
             error=value.get("error"),
             metrics=value.get("metrics"),
         )
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    """Where an evaluation of the round's scripts stands.
+
+    Values: ``key`` is the ``evaluate`` key and ``script`` the script that started it, or None for the one that reads.
+    ``evaluation_id`` is its ID in the scenario. ``state`` is ``queued``, ``running``, ``finished`` or ``failed``;
+    ``error`` says why it failed. ``mean_score`` is the mean of the rollouts that have a score: None until the evaluation finished, and
+    when every rollout failed. ``tasks`` reads the tasks through ``reef``.
+    """
+
+    reef: Reef = field(repr=False, compare=False)
+    key: str
+    evaluation_id: str
+    state: str
+    error: str | None = None
+    mean_score: float | None = None
+    script: str | None = None
+
+    @property
+    def ended(self) -> bool:
+        """Whether the evaluation ended, in success or failure."""
+        return self.state in ("finished", "failed")
+
+    @cached_property
+    def tasks(self) -> tuple[dict[str, Any], ...]:
+        """Every task, in order: its item ID ``task``, its ``task_index`` and its ``rollouts``, each with ``repeat``,
+        ``state`` (``waiting``, ``running``, ``scored`` or ``failed``), ``score``, ``rewards`` and ``error``. Read once,
+        page by page, when a script first asks for them: those of a running evaluation can be newer than ``state``."""
+        tasks: list[dict[str, Any]] = []
+        after: int | None = 0
+        while after is not None:
+            page = self.reef.request("GET", evaluation_path(self.key, script=self.script, after=after))
+            tasks.extend(page["tasks"])
+            after = page["next"]
+        return tuple(tasks)
 
 
 class ScriptState:
@@ -347,15 +386,13 @@ class Reef:
         *,
         key: str,
         title: str | None = None,
-        samples: str | None = None,
-        samples_config: Mapping[str, Any] | None = None,
-        report: str | None = None,
     ) -> TrajectorySet:
         """Write the trajectories of ``records`` (record IDs, or records as ``records`` gives them) as a new trajectory
         set. A report gives the trajectory of each call that it references, with its score as the reward.
 
         A record given as a mapping may also name ``calls``, for a report: a list of the IDs of inference records. The
-        report then gives one trajectory of exactly these calls, in this order, each reply of which trains.
+        report then gives one trajectory of exactly these calls, in this order. Each reply trains, except one that ended
+        abnormally, such as at the token limit.
 
         It may also name, for each of its trajectories: ``group``, its group, such as the comparison set of a grouped
         algorithm; ``teacher``, the request that a distillation teacher reads before the student's reply (``{"messages":
@@ -366,10 +403,6 @@ class Reef:
         score that the script judged itself. For example ``{**row, "teacher": {"messages": messages}, "weight": 1.0}``
         for a row of ``records``, whose other fields stay unsent. In a record that the script writes itself, with an
         ``agent_record_id`` and no ``sequence``, any other key raises ``ValueError``.
-
-        With ``samples``, a built-in samples class of Reef, such as ``reef.plugins.samples:DemonstrationSamples``,
-        makes the samples of each report, with ``samples_config`` as its settings and ``report`` as the report type,
-        such as ``reef.plugins.samples:TeacherContextReport``: every record is then a report.
         """
         listed: list[str | dict[str, Any]] = []
         for item in records:
@@ -387,19 +420,20 @@ class Reef:
         body: dict[str, Any] = {"key": key, "records": listed}
         if title is not None:
             body["title"] = title
-        if samples is not None:
-            body["samples"] = {"class": samples, "config": dict(samples_config or {})}
-            if report is not None:
-                body["samples"]["report"] = report
-        elif samples_config is not None or report is not None:
-            raise ValueError("samples_config and report go with samples")
-        made = self.request("POST", "/sets", body)
-        return TrajectorySet(
-            str(made["set"]),
-            int(made["records"]),
-            int(made["trajectory_count"]),
-            tuple(made.get("skipped", ())),
-        )
+        return trajectory_set_of(self.request("POST", "/sets", body))
+
+    def registered_set(self, key: str) -> TrajectorySet | None:
+        """The set that ``register_set`` wrote with ``key`` in this run, or None when it wrote none.
+
+        It needs no record. A script that writes its records from others, such as teacher requests, keeps the key in its
+        state before it calls ``register_set``: an attempt after a stop then finds the set here, also when the scenario
+        no longer keeps the records."""
+        try:
+            return trajectory_set_of(self.request("GET", f"/sets/{quote(key)}"))
+        except ReefClientError as exc:
+            if exc.status == 404:
+                return None
+            raise
 
     def register_tasks(
         self,
@@ -496,13 +530,83 @@ class Reef:
 
     def wait(self, key: str, *, timeout_s: float | None = None, poll_s: float = 5.0) -> Training:
         """Read the training of ``key`` every ``poll_s`` seconds until it ended; ``TimeoutError`` after ``timeout_s``.
-        A long job outlives a round: a script can instead end the round with ``resume_when(done=key)``."""
-        deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        while not (training := self.training(key)).ended:
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(f"the training {key!r} is {training.state} after {timeout_s} s")
-            time.sleep(poll_s)
-        return training
+        A long job outlives a round: a script can instead end the round with ``resume_when(done=key)``.
+        ``wait_evaluation`` waits for an evaluation, which may have the same key."""
+        return wait_until_ended(lambda: self.training(key), f"the training {key!r}", timeout_s, poll_s)
+
+    def evaluate(
+        self,
+        *,
+        key: str,
+        artifact_id: str | None = None,
+        component: str | None = None,
+        harness: str | None = None,
+        model: str | None = None,
+        benchmark: str | TaskSet | None = None,
+        collection: str | None = None,
+        task_names: Sequence[str] | None = None,
+        rollouts_per_task: int = 1,
+        max_concurrent_rollouts: int | None = None,
+        max_failed_fraction: float | None = None,
+    ) -> Evaluation:
+        """Start an evaluation of ``artifact_id`` and return it at once; ``evaluation`` and ``wait_evaluation`` read
+        where it stands. It never activates an artifact: only the round's decision does.
+
+        ``harness`` names the agent: ``terminus-2``, or ``oracle`` or ``nop``, which check the tasks and need no
+        artifact. A harness artifact takes ``model="active"`` in place of it. ``benchmark`` names the tasks, or is a
+        ``TaskSet``; ``task_names`` picks some of them by item ID. ``src`` must name a benchmark, and reach each task of
+        it: no held-out one. The tests may also name a ``collection``, or nothing for the scenario's ``eval`` split.
+
+        The keys of ``src`` and of the tests are separate, and also those of ``train``.
+        """
+        body: dict[str, Any] = {"key": key, "rollouts_per_task": rollouts_per_task}
+        for name, value in (
+            ("artifact_id", artifact_id),
+            ("component", component),
+            ("harness", None if harness is None else {"name": harness}),
+            ("model", model),
+            ("benchmark", benchmark.name if isinstance(benchmark, TaskSet) else benchmark),
+            ("collection", collection),
+            ("task_names", None if task_names is None else list(task_names)),
+            ("max_concurrent_rollouts", max_concurrent_rollouts),
+            ("max_failed_fraction", max_failed_fraction),
+        ):
+            if value is not None:
+                body[name] = value
+        self.request("POST", "/evaluations", body)
+        return self.evaluation(key)
+
+    def evaluation(self, key: str, *, script: str | None = None) -> Evaluation:
+        """Where the evaluation of the ``evaluate`` action ``key`` stands. ``script`` is the script that started it, by
+        default the one that asks: the tests also read those of ``src``. One small request reads the state, however
+        many tasks there are, so a script may poll it; ``Evaluation.tasks`` reads the tasks and their rollouts."""
+        value = self.request("GET", evaluation_path(key, script=script, limit=1))
+        return Evaluation(
+            self,
+            key,
+            evaluation_id=str(value["evaluation_id"]),
+            state=str(value["state"]),
+            error=value["error"],
+            mean_score=value["mean_score"],
+            script=script,
+        )
+
+    def wait_evaluation(
+        self, key: str, *, script: str | None = None, timeout_s: float | None = None, poll_s: float = 5.0
+    ) -> Evaluation:
+        """``wait`` for the evaluation of ``key``, which ``script`` started."""
+        return wait_until_ended(
+            lambda: self.evaluation(key, script=script), f"the evaluation {key!r}", timeout_s, poll_s
+        )
+
+    def evaluation_rollout(
+        self, key: str, task_index: int, repeat: int, *, script: str | None = None
+    ) -> dict[str, Any]:
+        """One rollout of the evaluation ``key``, by its task's ``task_index`` and its ``repeat``: its fields of
+        ``Evaluation.tasks`` with ``task`` and ``task_index``; ``reply``, the agent's last reply with text, or None; and
+        ``verifier_calls``, each ``{label, reply}``, the model calls that the task's verifier wrote to
+        ``/logs/verifier/judge/calls.jsonl``. The texts can arrive some seconds after the rollout ended."""
+        return self.request("GET", evaluation_path(key, f"/rollouts/{task_index}/{repeat}", script=script))
 
     def artifact_tree(self, artifact_id: str) -> ArtifactTree:
         """The files of the harness artifact ``artifact_id``, such as the round's ``serving_artifact``."""
@@ -531,8 +635,11 @@ class Reef:
         after_sequence: int | None = None,
         request_type: str | None = None,
     ) -> None:
-        """Open the next round only once ``new_records`` records came, at the Unix time ``at``, or once the training
-        of the ``train`` key ``done`` ended. Give exactly one.
+        """Open the next round only once ``new_records`` records came, at the Unix time ``at``, or once ``done`` ended.
+        Give exactly one.
+
+        ``done`` is the key of a ``train`` action, or of an evaluation that this script started. When both have the key,
+        the round waits for both.
 
         ``new_records`` counts the records after ``after_sequence``, such as the script's own cursor in its state, or
         after the scenario's newest record now. With ``request_type``, such as ``"report"``, only the records of that
@@ -607,6 +714,37 @@ class Reef:
 def quote(value: str) -> str:
     """``value`` as one path segment."""
     return urllib.parse.quote(value, safe="")
+
+
+def trajectory_set_of(made: Mapping[str, Any]) -> TrajectorySet:
+    """The set of a round route's answer ``{set, records, trajectory_count, skipped}``."""
+    return TrajectorySet(
+        str(made["set"]),
+        int(made["records"]),
+        int(made["trajectory_count"]),
+        tuple(made.get("skipped", ())),
+    )
+
+
+def evaluation_path(key: str, below: str = "", **query: str | int | None) -> str:
+    """The path of the evaluation ``key``, or of ``below`` it, with each value of ``query`` that is not None."""
+    given = urllib.parse.urlencode({name: value for name, value in query.items() if value is not None})
+    return f"/evaluations/{quote(key)}{below}" + (f"?{given}" if given else "")
+
+
+#: What ``wait_until_ended`` reads.
+Started = TypeVar("Started", Training, Evaluation)
+
+
+def wait_until_ended(read: Callable[[], Started], name: str, timeout_s: float | None, poll_s: float) -> Started:
+    """``read`` every ``poll_s`` seconds until what it reads ended; ``TimeoutError`` with ``name`` after
+    ``timeout_s``."""
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    while not (value := read()).ended:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(f"{name} is {value.state} after {timeout_s} s")
+        time.sleep(poll_s)
+    return value
 
 
 def pack_tasks(directories: Sequence[str | Path]) -> bytes:
@@ -693,6 +831,7 @@ def unpack_task(archive: bytes, target: Path) -> Path:
 
 __all__ = [
     "ArtifactTree",
+    "Evaluation",
     "Reef",
     "RoundContext",
     "RoundSummary",

@@ -36,7 +36,8 @@ ROUND = {
 class FakeRounds:
     """The round routes of one scenario, with the requests they got. ``records`` is the scenario's records;
     ``trainings`` the answers of the training status route, read in turn, the last one again and again; ``archives`` the
-    bytes of each task's archive."""
+    bytes of each task's archive. ``evaluation_states`` holds the states of the evaluation, read in turn as
+    ``trainings`` is; it has three tasks."""
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any]] = []
@@ -46,6 +47,8 @@ class FakeRounds:
         self.task_sets: list[Any] = []
         self.imports: list[Any] = []
         self.archives: dict[str, bytes] = {}
+        self.evaluations: list[Any] = []
+        self.evaluation_states = ["finished"]
         self.state: dict[str, Any] = {}
         self.records = [
             {"sequence": number, "agent_record_id": f"r{number}", "request_type": "report", "score": number % 2}
@@ -72,7 +75,11 @@ class FakeRounds:
         if (method, path) == ("POST", "/sets"):
             self.sets.append(body)
             made = {"set": "set-1", "records": len(body["records"]), "trajectory_count": len(body["records"])}
-            return 200, {**made, "skipped": ["r3"] if "samples" in body else []}
+            return 200, {**made, "skipped": [record for record in body["records"] if record == "gone"]}
+        if method == "GET" and path.startswith("/sets/"):
+            if not any(body["key"] == urllib.parse.unquote(path.removeprefix("/sets/")) for body in self.sets):
+                return 404, {"error": {"code": "not_found", "message": "no set"}}
+            return 200, {"set": "set-1", "records": 2, "trajectory_count": 2, "skipped": ["gone"]}
         if (method, path) == ("POST", "/tasks"):
             self.task_sets.append(body)
             return 200, {"set": "bench-1", "tasks": {name: f"id-{name}" for name in body.get("tasks", ["one"])}}
@@ -89,6 +96,23 @@ class FakeRounds:
         if (method, path) == ("POST", "/artifacts"):
             self.imports.append(body)
             return 200, {"artifact_id": "artifact:a2"}
+        if (method, path) == ("POST", "/evaluations"):
+            self.evaluations.append(body)
+            return 200, {"evaluation_id": "eval-1"}
+        if path == "/evaluations/e":
+            state = self.evaluation_states.pop(0) if len(self.evaluation_states) > 1 else self.evaluation_states[0]
+            # The server's pages have at most 100 tasks; this one has two.
+            after, limit = int(query.get("after", 0)), min(int(query.get("limit", 2)), 2)
+            scored = {"repeat": 0, "state": "scored", "score": 1.0, "rewards": {"reward": 1.0}, "error": None}
+            tasks = [{"task": f"id-{n}", "task_index": n, "rollouts": [scored]} for n in range(3)][after:][:limit]
+            values = {
+                "error": "it was cancelled" if state == "failed" else None,
+                "mean_score": 1.0 if state == "finished" else None,
+                "next": after + limit if after + limit < 3 else None,
+            }
+            return 200, {"evaluation_id": "eval-1", "state": state, "tasks": tasks, **values}
+        if path == "/evaluations/e/rollouts/2/0":
+            return 200, {"task": "id-2", "reply": "4", "verifier_calls": [{"label": "judge", "reply": "right"}]}
         if (method, path) == ("POST", "/train"):
             self.trains.append(body)
             return 200, {"request_id": "recipe:round:x:t"}
@@ -220,23 +244,17 @@ def test_a_script_outside_a_round_is_told_what_is_missing(monkeypatch) -> None:
         Reef.from_env()
 
 
-def test_a_built_in_samples_class_makes_the_samples_of_the_reports(rounds) -> None:
+def test_a_set_names_the_records_that_gave_no_trajectory(rounds) -> None:
     fake, reef = rounds
-    made = reef.register_set(
-        ["r1", "r3"],
-        key="k",
-        samples="reef.plugins.samples:DemonstrationSamples",
-        samples_config={"max_teacher_tokens": 2048},
-        report="reef.plugins.samples:TeacherContextReport",
-    )
-    assert made.skipped == ("r3",)
-    assert fake.sets[-1]["samples"] == {
-        "class": "reef.plugins.samples:DemonstrationSamples",
-        "config": {"max_teacher_tokens": 2048},
-        "report": "reef.plugins.samples:TeacherContextReport",
-    }
-    with pytest.raises(ValueError, match="go with samples"):
-        reef.register_set(["r1"], key="k", report="reef.plugins.samples:TeacherContextReport")
+    assert reef.register_set(["r1", "gone"], key="k").skipped == ("gone",)
+    assert fake.sets[-1] == {"key": "k", "records": ["r1", "gone"]}
+
+
+def test_a_later_attempt_finds_a_set_by_its_key(rounds) -> None:
+    _, reef = rounds
+    assert reef.registered_set("round-0/k") is None
+    made = reef.register_set(["r1", "gone"], key="round-0/k")
+    assert reef.registered_set("round-0/k") == made
 
 
 def test_a_record_with_a_group_puts_its_trajectories_in_the_group(rounds) -> None:
@@ -449,3 +467,70 @@ def test_src_gets_the_address_and_the_key_of_the_served_model(rounds, monkeypatc
     monkeypatch.setenv("REEF_MODEL_GATEWAY_URL", "https://reef.test/reef/scenarios/s/evaluation/")
     reef = Reef.from_env()
     assert (reef.model_url, reef.model_token) == ("https://reef.test/reef/scenarios/s/evaluation", TOKEN)
+
+
+def reads_of(fake: FakeRounds) -> list[str]:
+    """The query of each read of the evaluation so far."""
+    return [path.partition("?")[2] for method, path, _ in fake.requests if method == "GET" and "/evaluations/e" in path]
+
+
+def test_a_script_evaluates_waits_and_reads_every_task_once(rounds) -> None:
+    fake, reef = rounds
+    fake.evaluation_states = ["running", "running", "running", "finished"]
+    started = reef.evaluate(key="e", artifact_id="a2", harness="terminus-2", benchmark=TaskSet("bench-1", {}))
+    assert (started.evaluation_id, started.state, started.ended) == ("eval-1", "running", False)
+    assert fake.evaluations == [
+        {
+            "key": "e",
+            "rollouts_per_task": 1,
+            "artifact_id": "a2",
+            "harness": {"name": "terminus-2"},
+            "benchmark": "bench-1",
+        }
+    ]
+    done = reef.wait_evaluation("e", poll_s=0.01)
+    assert (done.state, done.ended, done.error, done.mean_score) == ("finished", True, None, 1.0)
+    # The state alone needs one task of each read, not every page.
+    assert reads_of(fake) == ["limit=1"] * 4
+    assert [task["task"] for task in done.tasks] == ["id-0", "id-1", "id-2"]
+    assert done.tasks[2]["rollouts"][0]["score"] == 1.0
+    assert reads_of(fake)[4:] == ["after=0", "after=2"]
+
+
+def test_the_tests_read_the_evaluation_of_src(rounds) -> None:
+    fake, reef = rounds
+    fake.evaluation_states = ["failed"]
+    read = reef.evaluation("e", script="src")
+    assert (read.state, read.ended, read.error, read.script) == ("failed", True, "it was cancelled", "src")
+    assert len(read.tasks) == 3
+    assert reef.evaluation_rollout("e", 2, 0, script="src")["verifier_calls"] == [{"label": "judge", "reply": "right"}]
+    assert reads_of(fake) == ["script=src&limit=1", "script=src&after=0", "script=src&after=2", "script=src"]
+
+
+def test_an_evaluation_sends_what_the_script_names_and_a_wait_ends_in_time(rounds) -> None:
+    fake, reef = rounds
+    fake.evaluation_states = ["running"]
+    reef.evaluate(
+        key="e",
+        model="active",
+        component="harness",
+        collection="c",
+        task_names=("id-0",),
+        rollouts_per_task=3,
+        max_concurrent_rollouts=2,
+        max_failed_fraction=0.0,
+    )
+    assert fake.evaluations[-1] == {
+        "key": "e",
+        "model": "active",
+        "component": "harness",
+        "collection": "c",
+        "task_names": ["id-0"],
+        "rollouts_per_task": 3,
+        "max_concurrent_rollouts": 2,
+        "max_failed_fraction": 0.0,
+    }
+    with pytest.raises(TimeoutError, match="the evaluation 'e' is running"):
+        reef.wait_evaluation("e", timeout_s=0.02, poll_s=0.01)
+    with pytest.raises(TimeoutError, match="the training 't' is queued"):
+        reef.wait("t", timeout_s=0.02, poll_s=0.01)
