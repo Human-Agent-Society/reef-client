@@ -3,7 +3,11 @@ round token, and writes the tests' decision where Harbor reads it."""
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import os
+import tarfile
 import threading
 import urllib.parse
 from collections.abc import Iterator
@@ -14,7 +18,7 @@ from typing import Any
 import pytest
 
 from reef_client import ReefClientError
-from reef_client.recipe import Reef, TrajectorySet
+from reef_client.recipe import Reef, TaskSet, TrajectorySet
 
 TOKEN = "reef-round.claims.signature"
 ROUND = {
@@ -31,12 +35,17 @@ ROUND = {
 
 class FakeRounds:
     """The round routes of one scenario, with the requests they got. ``records`` is the scenario's records;
-    ``trainings`` the answers of the training status route, read in turn, the last one again and again."""
+    ``trainings`` the answers of the training status route, read in turn, the last one again and again; ``archives`` the
+    bytes of each task's archive."""
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str, Any]] = []
         self.sets: list[Any] = []
         self.resumes: list[Any] = []
+        self.trains: list[Any] = []
+        self.task_sets: list[Any] = []
+        self.imports: list[Any] = []
+        self.archives: dict[str, bytes] = {}
         self.state: dict[str, Any] = {}
         self.records = [
             {"sequence": number, "agent_record_id": f"r{number}", "request_type": "report", "score": number % 2}
@@ -64,7 +73,24 @@ class FakeRounds:
             self.sets.append(body)
             made = {"set": "set-1", "records": len(body["records"]), "trajectory_count": len(body["records"])}
             return 200, {**made, "skipped": ["r3"] if "samples" in body else []}
+        if (method, path) == ("POST", "/tasks"):
+            self.task_sets.append(body)
+            return 200, {"set": "bench-1", "tasks": {name: f"id-{name}" for name in body.get("tasks", ["one"])}}
+        if (method, path) == ("GET", "/tasks"):
+            after = int(query["after"])
+            rows = [{"id": f"id-{n}", "name": f"t{n}", "splits": ["train"]} for n in range(after + 1, after + 3)]
+            return 200, {"benchmark": query["benchmark"], "tasks": rows, "next": after + 2 if after < 4 else None}
+        if path.startswith("/tasks/"):
+            return 200, self.archives[urllib.parse.unquote(path.removeprefix("/tasks/").removesuffix("/archive"))]
+        if (method, path) == ("GET", "/artifacts/artifact%3Aa1/tree"):
+            parts = {"rules": {"path": "rules.md", "format": "text", "review": False}}
+            tree = {"artifact_id": "artifact:a1", "files": {"rules.md": "Be brief."}}
+            return 200, {**tree, "adapter": "demo", "parts": parts, "config_targets": ["primary"]}
+        if (method, path) == ("POST", "/artifacts"):
+            self.imports.append(body)
+            return 200, {"artifact_id": "artifact:a2"}
         if (method, path) == ("POST", "/train"):
+            self.trains.append(body)
             return 200, {"request_id": "recipe:round:x:t"}
         if (method, path) == ("GET", "/train/t"):
             return 200, self.trainings.pop(0) if len(self.trainings) > 1 else self.trainings[0]
@@ -78,6 +104,7 @@ class FakeRounds:
 
 @pytest.fixture
 def rounds(tmp_path: Path, monkeypatch) -> Iterator[tuple[FakeRounds, Reef]]:
+    monkeypatch.delenv("REEF_MODEL_GATEWAY_URL", raising=False)
     fake = FakeRounds()
 
     class Handler(BaseHTTPRequestHandler):
@@ -89,7 +116,7 @@ def rounds(tmp_path: Path, monkeypatch) -> Iterator[tuple[FakeRounds, Reef]]:
             body = json.loads(self.rfile.read(length)) if length else None
             fake.requests.append((method, self.path, self.headers.get("Authorization")))
             status, answer = fake.answer(method, self.path, body)
-            data = json.dumps(answer).encode()
+            data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -253,3 +280,172 @@ def test_a_record_with_teacher_candidates_names_them_for_its_trajectories(rounds
     ]
     reef.register_set([{"agent_record_id": "i1", "teachers": teachers, "reward": 1.0}], key="k")
     assert fake.sets[-1]["records"] == [{"record": "i1", "teachers": teachers, "reward": 1.0}]
+
+
+def test_a_report_names_the_calls_of_its_one_trajectory(rounds) -> None:
+    fake, reef = rounds
+    own = {"messages": None}
+    reef.register_set(
+        [{"agent_record_id": "r1", "calls": ["i1", "i2"]}, {"agent_record_id": "r3", "calls": ["i4"], "teacher": own}],
+        key="k",
+    )
+    assert fake.sets[-1]["records"] == [
+        {"record": "r1", "calls": ["i1", "i2"]},
+        {"record": "r3", "calls": ["i4"], "teacher": own},
+    ]
+
+
+def test_a_record_of_the_scripts_own_names_only_known_keys(rounds) -> None:
+    fake, reef = rounds
+    # A record as Reef gives it: its other fields stay unsent, also one that a newer Reef adds.
+    row = {"sequence": 1, "agent_record_id": "r1", "request_type": "report", "score": 1.0, "added_later": 1}
+    reef.register_set([row, {**row, "agent_record_id": "r2", "weight": 1.0}], key="k")
+    assert fake.sets[-1]["records"] == ["r1", {"record": "r2", "weight": 1.0}]
+    sent = len(fake.sets)
+    # A misspelled choice, and the wire form's own key.
+    for unknown in ({"wieght": 1.0}, {"call": ["i1"]}, {"record": "r1"}):
+        with pytest.raises(ValueError, match=f"not {next(iter(unknown))}"):
+            reef.register_set([{"agent_record_id": "r1", **unknown}], key="k")
+    assert len(fake.sets) == sent
+
+
+def test_an_ended_training_has_the_metrics_of_its_job(rounds) -> None:
+    fake, reef = rounds
+    assert reef.training("t").metrics is None
+    metrics = {"rollout_rewards": {"id-one": [1.0, 0.0]}, "optimizer_steps": 2}
+    fake.trainings = [{"request_id": "x", "state": "finished", "job_id": "j", "artifact_id": "a2", "metrics": metrics}]
+    assert reef.training("t").metrics == metrics
+    # An older Reef gives none.
+    del fake.trainings[0]["metrics"]
+    assert reef.training("t").metrics is None
+
+
+def task_directory(root: Path, name: str) -> Path:
+    """A task directory with a script, a hidden file and an empty directory."""
+    directory = root / name
+    (directory / "tests").mkdir(parents=True)
+    (directory / "empty").mkdir()
+    (directory / "instruction.md").write_text(f"Solve {name}. \u00e9")
+    (directory / ".hidden").write_text("")
+    (directory / "tests" / "test.sh").write_text("#!/bin/bash\n")
+    (directory / "tests" / "test.sh").chmod(0o755)
+    return directory
+
+
+def contents(directory: Path) -> dict[str, tuple[bytes, bool] | None]:
+    """The bytes and the executable flag of each file below ``directory``, and None for each directory."""
+    return {
+        path.relative_to(directory).as_posix(): None if path.is_dir() else (path.read_bytes(), os.access(path, os.X_OK))
+        for path in directory.rglob("*")
+    }
+
+
+def test_src_registers_task_directories_and_gets_them_back(rounds, tmp_path: Path) -> None:
+    fake, reef = rounds
+    one, two = (task_directory(tmp_path / "made", name) for name in ("one", "two"))
+    # A hard link is a file of its own in the archive.
+    os.link(one / "instruction.md", one / "same.md")
+    made = reef.register_tasks(key="k", directories=[one, str(two)], split="train", title="Made")
+    assert made == TaskSet("bench-1", {"one": "id-one"})
+    body = fake.task_sets[-1]
+    assert (set(body), body["split"], body["title"]) == ({"key", "archive", "split", "title"}, "train", "Made")
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(body["archive"])), mode="r:gz") as tar:
+        assert all(member.isreg() or member.isdir() for member in tar)
+        assert {name.split("/")[0] for name in tar.getnames()} == {"one", "two"}
+    # The same files at another time are the same bytes.
+    os.utime(one / "instruction.md", (1, 1))
+    reef.register_tasks(key="k", directories=[two, one], split="train", title="Made")
+    assert fake.task_sets[-1] == body
+
+    reef.train(key="t", sets=[made, {"benchmark": "seeds"}, "set-1"])
+    assert fake.trains[-1]["sets"] == [{"benchmark": "bench-1"}, {"benchmark": "seeds"}, {"name": "set-1"}]
+
+    reef.register_tasks(key="one", directories=[one])
+    fake.archives["lib/id-one"] = base64.b64decode(fake.task_sets[-1]["archive"])
+    directory = reef.download_task("lib/id-one", tmp_path / "read" / "tasks")
+    assert directory == tmp_path / "read" / "tasks" / "one" and contents(directory) == contents(one)
+    assert [path.name for path in directory.parent.iterdir()] == ["one"]
+    with pytest.raises(FileExistsError):
+        reef.download_task("lib/id-one", tmp_path / "read" / "tasks")
+
+
+def test_src_registers_tasks_by_id_and_lists_every_page(rounds) -> None:
+    fake, reef = rounds
+    made = reef.register_tasks(key="accepted", tasks=("a", "b"))
+    assert fake.task_sets[-1] == {"key": "accepted", "tasks": ["a", "b"]}
+    assert made.tasks == {"a": "id-a", "b": "id-b"}
+    assert [task["name"] for task in reef.tasks("a set")] == [f"t{number}" for number in range(1, 7)]
+
+
+def test_register_tasks_refuses_what_is_no_task_directory(rounds, tmp_path: Path) -> None:
+    fake, reef = rounds
+    one, other = task_directory(tmp_path, "one"), task_directory(tmp_path / "other", "one")
+    linked = task_directory(tmp_path, "linked")
+    (linked / "secret").symlink_to("/etc/passwd")
+    for given, message in (
+        ({}, "one of the two"),
+        ({"directories": [one], "tasks": ["a"]}, "one of the two"),
+        ({"directories": str(one)}, "are lists"),
+        ({"tasks": "a"}, "are lists"),
+        ({"directories": [one, other]}, "same name"),
+        ({"directories": [tmp_path / "missing"]}, "not a task directory"),
+        ({"directories": [one / "instruction.md"]}, "not a task directory"),
+        ({"directories": ["/"]}, "not a task directory"),
+        ({"directories": [linked]}, "is a link or a special file"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            reef.register_tasks(key="k", **given)
+    assert fake.task_sets == []
+
+
+def entry(name: str, kind: bytes = tarfile.REGTYPE, link: str = "") -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname = kind, link
+    return info
+
+
+@pytest.mark.parametrize(
+    ("entries", "message"),
+    [
+        ([entry("one/a"), entry("../out")], "not a relative path"),
+        ([entry("one/../../out")], "not a relative path"),
+        ([entry("/tmp/out")], "not a relative path"),
+        ([entry(".", tarfile.DIRTYPE)], "not a relative path"),
+        ([entry("one/link", tarfile.SYMTYPE, "/etc"), entry("one/link/out")], "not a file or a directory"),
+        ([entry("one/a"), entry("one/b", tarfile.LNKTYPE, "one/a")], "not a file or a directory"),
+        ([entry("one/pipe", tarfile.FIFOTYPE)], "not a file or a directory"),
+        ([entry("one")], "outside the task"),
+        ([entry("one/a"), entry("two/a")], "2 tasks"),
+        ([], "0 tasks"),
+    ],
+)
+def test_a_download_writes_nothing_of_an_unsafe_archive(rounds, tmp_path: Path, entries, message: str) -> None:
+    fake, reef = rounds
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for info in entries:
+            tar.addfile(info)
+    fake.archives["t"] = buffer.getvalue()
+    target = tmp_path / "target" / "tasks"
+    with pytest.raises(ValueError, match=message):
+        reef.download_task("t", target)
+    assert not target.parent.exists()
+
+
+def test_src_reads_a_harness_and_imports_edited_files(rounds) -> None:
+    fake, reef = rounds
+    tree = reef.artifact_tree("artifact:a1")
+    assert (tree.artifact_id, tree.adapter, tree.config_targets) == ("artifact:a1", "demo", ("primary",))
+    assert tree.parts["rules"]["path"] == "rules.md"
+    files = {**tree.files, "rules.md": "Be brief. Check the units."}
+    assert reef.import_artifact(files, key="k", parent_artifact_id=tree.artifact_id) == "artifact:a2"
+    assert fake.imports == [{"key": "k", "files": files, "parent_artifact_id": "artifact:a1"}]
+
+
+def test_src_gets_the_address_and_the_key_of_the_served_model(rounds, monkeypatch) -> None:
+    _, reef = rounds
+    # The tests, and a scenario that serves no model, get no address.
+    assert reef.model_url is None and reef.model_token is None
+    monkeypatch.setenv("REEF_MODEL_GATEWAY_URL", "https://reef.test/reef/scenarios/s/evaluation/")
+    reef = Reef.from_env()
+    assert (reef.model_url, reef.model_token) == ("https://reef.test/reef/scenarios/s/evaluation", TOKEN)

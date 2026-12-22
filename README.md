@@ -30,9 +30,14 @@ import package is the inner [`reef_client/`](reef_client) directory:
   (`from reef_client.recipe import Reef`): `Reef.from_env()` reads the round
   that Reef runs the script in, and its methods call the round routes with the
   round token: read the scenario's records, register some as a trajectory set,
-  train on it, wait for the job and propose its artifact, keep state across
+  train on it, wait for the job and propose its artifact, register task
+  directories as a benchmark and download a task (`Reef.register_tasks`,
+  `Reef.download_task`), read the files of a harness artifact and import edited
+  ones (`Reef.artifact_tree`, `Reef.import_artifact`), keep state across
   rounds, set when the next round opens or finish the run, and, in the tests,
-  write the decision that Harbor reads (`Reef.decide`). Install it in the
+  write the decision that Harbor reads (`Reef.decide`). `Reef.model_url` and
+  `Reef.model_token` are the base URL and the key for a client that calls the
+  model that the scenario serves. Install it in the
   recipe's image with `pip install reef-client`.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
