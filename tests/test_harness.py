@@ -193,10 +193,11 @@ def test_a_missing_agent_installs_its_pinned_npm_package(tmp_path: Path, monkeyp
 
 class FakeService:
     """One address of a split Reef: it answers the paths in ``answers`` and 404 for the others, and keeps the
-    requests it got, by method and path."""
+    requests it got, by method and path. ``refusals`` holds the status and the body of the paths that it refuses."""
 
     def __init__(self, answers: dict[tuple[str, str], dict]) -> None:
         self.answers = answers
+        self.refusals: dict[tuple[str, str], tuple[int, str]] = {}
         self.requests: list[tuple[str, str]] = []
         service = self
 
@@ -210,7 +211,11 @@ class FakeService:
                 service.requests.append((method, path))
                 answer = service.answers.get((method, path))
                 data = b"404: Not Found" if answer is None else json.dumps(answer).encode()
-                self.send_response(404 if answer is None else 200)
+                status = 404 if answer is None else 200
+                if (method, path) in service.refusals:
+                    status, text = service.refusals[method, path]
+                    data = text.encode()
+                self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -301,3 +306,40 @@ def test_connect_takes_the_harness_url_from_the_option_else_the_variable(tmp_pat
         main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "c")])
     assert [record["harness_url"] for record in records] == [harness.url, "http://other.invalid", control.url]
     assert control.requests == [("GET", "/reef/scenarios")] * 3
+
+
+def refusal_body(code: str, message: str) -> str:
+    """Reef's JSON error body."""
+    error = {"code": code, "message": message, "retryable": False, "details": {}}
+    return json.dumps({"error": error, "request_id": "4f0c"})
+
+
+@pytest.mark.parametrize("body", [refusal_body("invalid_request", "claude/x is no path"), "claude/x is no path"])
+def test_a_refused_import_says_why_without_the_json(tmp_path: Path, split_reef, body: str) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    harness.refusals["POST", "/reef/harness/import"] = (400, body)
+    with pytest.raises(HarnessSyncError) as refused:
+        install.import_files({"claude/x": "x"})
+    assert str(refused.value) == "claude/x is no path"
+
+
+def test_the_command_prints_a_refusal_without_the_json(tmp_path: Path, monkeypatch, split_reef, capsys) -> None:
+    control, harness = split_reef
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.delenv("REEF_HARNESS_URL", raising=False)
+    control.refusals["GET", "/reef/scenarios"] = (503, refusal_body("unavailable", "the store is down"))
+    with pytest.raises(SystemExit) as stopped:
+        main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "s")])
+    text = "Reef service returned 503: the store is down (request 4f0c)"
+    assert stopped.value.code == f"reef-client harness: {text}"
+
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.install(HEAD)
+    harness.refusals["GET", "/reef/harness"] = (503, refusal_body("unavailable", "the store is down"))
+    install.try_sync()
+    assert f"Reef did not answer ({text})" in capsys.readouterr().err
+    harness.refusals["GET", "/reef/harness"] = (404, refusal_body("not_found", "no such route"))
+    with pytest.raises(HarnessSyncError, match=r"answered 404: no such route\. If"):
+        install.head()

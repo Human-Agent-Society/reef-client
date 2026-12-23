@@ -347,7 +347,7 @@ class HarnessInstall:
     def not_found(self, exc: ReefClientError) -> HarnessSyncError:
         """The error for a 404 from the harness routes, which may mean that ``harness_url`` serves none of them."""
         return HarnessSyncError(
-            f"{self.harness_url} answered 404: {exc.body[:400]}. If the harness service of this Reef has another "
+            f"{self.harness_url} answered 404: {exc.message[:400]}. If the harness service of this Reef has another "
             "address, connect again with --harness-url naming it"
         )
 
@@ -389,7 +389,7 @@ class HarnessInstall:
             )
         except ReefClientError as exc:
             if exc.status in (400, 409):
-                raise HarnessSyncError(exc.body) from exc
+                raise HarnessSyncError(exc.message) from exc
             if exc.status == 404:
                 raise self.not_found(exc) from exc
             raise
@@ -567,7 +567,7 @@ class HarnessInstall:
         except HarnessSyncError as exc:
             print(f"{kept}: {exc}", file=sys.stderr)
         except (ReefClientError, OSError) as exc:
-            print(f"{kept}: Reef did not answer ({exc}); the next run syncs", file=sys.stderr)
+            print(f"{kept}: Reef did not answer ({failure_text(exc)}); the next run syncs", file=sys.stderr)
 
     def run(self, agent_args: Sequence[str]) -> int:
         """Sync, run the agent on the layer with ``agent_args`` added, and when it exits send what the session changed
@@ -691,6 +691,15 @@ def connect(scenario: str | None, reef_url: str | None, directory: Path | None, 
     return "\n".join(lines)
 
 
+def failure_text(exc: ReefClientError | OSError) -> str:
+    """``exc`` for a person: a refusal's status, its message without the JSON around it, and the request ID that the
+    Reef logs hold, when the answer names one; the text of an ``OSError``."""
+    if isinstance(exc, OSError):
+        return str(exc)
+    request = "" if exc.request_id is None else f" (request {exc.request_id})"
+    return f"Reef service returned {exc.status}: {exc.message[:400]}{request}"
+
+
 def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
     """The arguments before the first ``--``, and the agent's arguments after it."""
     if "--" not in argv:
@@ -746,7 +755,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise SystemExit(f"reef-client harness: {exc}") from exc
     except (ReefClientError, OSError) as exc:
         # The send after a run reports to a file the next run prints: a line, not a traceback.
-        raise SystemExit(f"reef-client harness: {exc}") from exc
+        raise SystemExit(f"reef-client harness: {failure_text(exc)}") from exc
 
 
 __all__ = [
