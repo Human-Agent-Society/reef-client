@@ -35,7 +35,8 @@ import package is the inner [`reef_client/`](reef_client) directory:
   `Reef.download_task`), read the files of a harness artifact and import edited
   ones (`Reef.artifact_tree`, `Reef.import_artifact`), evaluate an artifact and
   read the scores and the replies of its rollouts (`Reef.evaluate`,
-  `Reef.evaluation`, `Reef.evaluation_rollout`), keep state across
+  `Reef.evaluation`, `Reef.evaluation_rollout`, with `messages=True` for the
+  agent's conversation too), keep state across
   rounds, set when the next round opens or finish the run, and, in the tests,
   write the decision that Harbor reads (`Reef.decide`). `Reef.model_url` and
   `Reef.model_token` are the base URL and the key for a client that calls the
@@ -106,6 +107,11 @@ for step in range(3):
   `report_schema` (`contract(scenario)`) before it sends it, and raises
   `ReportCheckError` (HTTP status 400) that names the field, such as
   `metadata.passed is required`.
+- A refused call raises `ReefClientError`. Act on its `status` and `code`,
+  such as `model_not_ready`; `message` is the text for a person. `retryable`
+  says whether the same request can pass later, and `request_id` finds the
+  refusal in the Reef logs. `code` is `None` when the answer names none, and
+  `retryable` and `request_id` are `None` for a model route and an older Reef.
 - In a split deployment, the model calls (`inference*`) and
   `wait_for_inference` go to the inference service, and the other calls,
   `report` included, go to control: use one client for each.
@@ -122,7 +128,8 @@ python -m reef_client import records.jsonl --url https://reef.example.com --scen
 ```
 
 No `reef-infra`, training libraries, or third-party HTTP client is required.
-Authentication is read from `REEF_TOKEN` when set.
+Authentication is read from `REEF_TOKEN` when set. Without `--url`, the importer
+uses the URL in `REEF_URL`.
 
 Each UTF-8 JSONL line is an existing record envelope. IDs must stay stable and
 reports must follow their referenced inferences:

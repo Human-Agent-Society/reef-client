@@ -57,8 +57,9 @@ class RoundSummary:
 
     Values: ``round`` is the round's number; ``outcome`` is ``served`` (a candidate serves), ``kept`` (the serving
     artifact stays) or ``failed``. ``candidates`` are the artifacts that ``src`` proposed; ``served_artifact`` is the
-    one that serves after the round, or None. ``feedback`` is what the tests told later rounds. ``metrics`` and
-    ``reason`` are the tests' numbers and words: only the tests see them, so they are empty and None for ``src``.
+    one that serves after the round, or None when the outcome is not ``served``. ``feedback`` is what the tests told
+    later rounds. ``metrics`` and ``reason`` are the tests' numbers and words. Only the tests see them: for ``src``,
+    ``metrics`` is empty and ``reason`` None. For a round without tests, ``reason`` is empty.
     """
 
     round: int
@@ -87,8 +88,10 @@ class RoundContext:
     """The context of the round, from ``round.json``.
 
     Values: ``recipe_name`` and ``recipe_version`` name the recipe. ``round`` counts from 0 and ``attempt`` from 1: a
-    round that stopped with an error runs again as its next attempt. ``start_artifact`` is the artifact that the
-    round starts from and ``serving_artifact`` the one that serves; each is None while the runtime has none.
+    round that stopped with an error runs again as its next attempt. ``start_artifact`` is the training start when the
+    attempt opened: the newest trained artifact, also when it does not serve, or the one that an operator chose with
+    ``train-from``. ``training_start`` is the same value under
+    a clearer name. ``serving_artifact`` is the artifact that served then. Each is None while the runtime has none.
     ``config`` is the recipe's ``config`` with the run's overrides. ``budget`` is the budget's limits and use, as
     ``round.json`` holds them. ``history`` holds each earlier decided round, oldest first.
     """
@@ -102,6 +105,12 @@ class RoundContext:
     config: dict[str, Any]
     budget: dict[str, Any]
     history: tuple[RoundSummary, ...]
+
+    @property
+    def training_start(self) -> str | None:
+        """The artifact that training started from by default when the attempt opened, or None while the runtime had
+        none: the value of ``start_artifact``. A job that finished in this attempt does not change it."""
+        return self.start_artifact
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> RoundContext:
@@ -242,8 +251,10 @@ class Evaluation:
     @cached_property
     def tasks(self) -> tuple[dict[str, Any], ...]:
         """Every task, in order: its item ID ``task``, its ``task_index`` and its ``rollouts``, each with ``repeat``,
-        ``state`` (``waiting``, ``running``, ``scored`` or ``failed``), ``score``, ``rewards`` and ``error``. Read once,
-        page by page, when a script first asks for them: those of a running evaluation can be newer than ``state``."""
+        ``state`` (``waiting``, ``running``, ``scored`` or ``failed``), ``score``, ``rewards`` and ``error``. ``score``
+        is None unless the rollout is ``scored``, and ``error`` None unless it ``failed``. ``rewards`` is None unless it
+        is ``scored``, and also for a scored one whose rewards Reef no longer keeps. Read once, page by page, when a
+        script first asks for them: those of a running evaluation can be newer than ``state``."""
         tasks: list[dict[str, Any]] = []
         after: int | None = 0
         while after is not None:
@@ -364,7 +375,10 @@ class Reef:
         return ScriptState(self, "tests")
 
     def round_record(self) -> dict[str, Any]:
-        """The round as Reef keeps it: its stage, its candidates, its resume condition and finish reason."""
+        """The round as Reef keeps it: ``round``, ``attempt``, ``stage`` (``src``, ``tests`` or ``decided``),
+        ``start_artifact`` and ``serving_artifact`` (as in ``RoundContext``), ``candidates``, ``resume`` and
+        ``finish_reason``. ``resume``, the condition of the next round, is None until a script calls ``resume_when``, and
+        ``finish_reason`` None until one calls ``finish``."""
         return self.request("GET", "/round")
 
     def records(self, *, after_sequence: int = 0, request_type: str | None = None) -> Iterator[dict[str, Any]]:
@@ -381,8 +395,10 @@ class Reef:
             after = page.get("next_after_sequence")
 
     def record(self, record_id: str) -> dict[str, Any]:
-        """The record ``record_id`` with its ``payload``; a call also with its ``call``, the messages and the reply as a
-        chat template reads them, and its ``trajectory``, the calls of the conversation that it ends."""
+        """The record ``record_id`` with its ``payload``; an inference record also with its ``call``, the messages and
+        the reply as a chat template reads them, and its ``trajectory``, the calls of the conversation that it ends.
+        ``call`` is None when the record's response is no reply. Each call of ``trajectory`` is ``{record, artifact_id,
+        kept}``: ``kept`` is False and ``artifact_id`` None for one that the scenario no longer keeps."""
         return self.request("GET", f"/records/{quote(record_id)}")
 
     def register_set(
@@ -617,13 +633,21 @@ class Reef:
         )
 
     def evaluation_rollout(
-        self, key: str, task_index: int, repeat: int, *, script: str | None = None
+        self, key: str, task_index: int, repeat: int, *, script: str | None = None, messages: bool = False
     ) -> dict[str, Any]:
         """One rollout of the evaluation ``key``, by its task's ``task_index`` and its ``repeat``: its fields of
         ``Evaluation.tasks`` with ``task`` and ``task_index``; ``reply``, the agent's last reply with text, or None; and
         ``verifier_calls``, each ``{label, reply}``, the model calls that the task's verifier wrote to
-        ``/logs/verifier/judge/calls.jsonl``. The texts can arrive some seconds after the rollout ended."""
-        return self.request("GET", evaluation_path(key, f"/rollouts/{task_index}/{repeat}", script=script))
+        ``/logs/verifier/judge/calls.jsonl``, where a label or a reply can be None. The texts can arrive some seconds
+        after the rollout ended.
+
+        With ``messages=True``, also ``messages``, the conversation of the agent's last answered call, oldest message
+        first and its reply last, or None without such a call; and ``messages_left_out``, the number of the oldest
+        messages that Reef left out of a long one. A Reef older than this option (Reef PR #2642) gives neither key."""
+        path = evaluation_path(
+            key, f"/rollouts/{task_index}/{repeat}", script=script, messages="true" if messages else None
+        )
+        return self.request("GET", path)
 
     def artifact_tree(self, artifact_id: str) -> ArtifactTree:
         """The files of the harness artifact ``artifact_id``, such as the round's ``serving_artifact``."""

@@ -114,7 +114,10 @@ class FakeRounds:
             }
             return 200, {"evaluation_id": "eval-1", "state": state, "tasks": tasks, **values}
         if path == "/evaluations/e/rollouts/2/0":
-            return 200, {"task": "id-2", "reply": "4", "verifier_calls": [{"label": "judge", "reply": "right"}]}
+            left = {"task": "id-2", "reply": "4", "verifier_calls": [{"label": "judge", "reply": "right"}]}
+            if query.get("messages") == "true":
+                left |= {"messages": [{"role": "assistant", "content": "4"}], "messages_left_out": 0}
+            return 200, left
         if (method, path) == ("POST", "/train"):
             self.trains.append(body)
             return 200, {"request_id": "recipe:round:x:t"}
@@ -125,7 +128,9 @@ class FakeRounds:
         if (method, path) in (("POST", "/resume"), ("POST", "/finish")):
             self.resumes.append(body)
             return 200, {}
-        return 409, {"error": "the run used the key 'k' for another register_set request", "code": "action_conflict"}
+        message = "the run used the key 'k' for another register_set request"
+        error = {"code": "action_conflict", "message": message, "retryable": False, "details": {}}
+        return 409, {"error": error, "request_id": "request-1"}
 
 
 @pytest.fixture
@@ -177,6 +182,7 @@ def rounds(tmp_path: Path, monkeypatch) -> Iterator[tuple[FakeRounds, Reef]]:
 def test_the_helper_reads_its_round_and_pages_through_the_records(rounds) -> None:
     fake, reef = rounds
     assert (reef.round.round, reef.round.recipe_name, reef.config) == (2, "minimal", {"min_score": 1.0})
+    assert reef.round.training_start == reef.round.start_artifact == "a1"
     assert reef.round.history[0].served_artifact == "a1" and reef.round.history[0].metrics == {}
     passed = [row for row in reef.records(after_sequence=10, request_type="report") if row["score"] >= 1]
     assert [row["sequence"] for row in passed] == list(range(11, 151, 2))
@@ -217,7 +223,7 @@ def test_the_state_keeps_json_values_and_a_refusal_raises(rounds) -> None:
     assert reef.state.get("plan") is None
     with pytest.raises(ReefClientError) as refused:
         reef.request("POST", "/unknown", {})
-    assert refused.value.status == 409 and "action_conflict" in refused.value.body
+    assert (refused.value.status, refused.value.code) == (409, "action_conflict")
 
 
 def test_the_tests_write_their_decision_where_harbor_reads_it(rounds, tmp_path: Path) -> None:
@@ -515,6 +521,14 @@ def test_the_tests_read_the_evaluation_of_src(rounds) -> None:
     assert len(read.tasks) == 3
     assert reef.evaluation_rollout("e", 2, 0, script="src")["verifier_calls"] == [{"label": "judge", "reply": "right"}]
     assert reads_of(fake) == ["script=src&limit=1", "script=src&after=0", "script=src&after=2", "script=src"]
+
+
+def test_a_script_reads_the_conversation_of_a_rollout(rounds) -> None:
+    fake, reef = rounds
+    read = reef.evaluation_rollout("e", 2, 0, messages=True)
+    assert (read["messages"], read["messages_left_out"]) == ([{"role": "assistant", "content": "4"}], 0)
+    assert "messages" not in reef.evaluation_rollout("e", 2, 0)
+    assert reads_of(fake) == ["messages=true", ""]
 
 
 def test_an_evaluation_sends_what_the_script_names_and_a_wait_ends_in_time(rounds) -> None:
