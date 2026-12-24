@@ -57,6 +57,21 @@ def send(
     that fails raises the ``OSError`` of ``urllib``. ``ValueError`` for an address that is not ``http`` or
     ``https``: ``urllib`` would open a file or an FTP address too.
     """
+    response, answered = open_answer(method, url, headers=headers, body=body, timeout_s=timeout_s)
+    with response:
+        return response.read(), answered
+
+
+def open_answer(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    body: Mapping[str, Any] | None = None,
+    timeout_s: float,
+) -> tuple[Any, dict[str, str]]:
+    """``send`` up to the head of the answer: the open response, whose body the caller reads and which it closes,
+    and the headers. For an answer that is read as it arrives; it raises what ``send`` raises."""
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"the address of Reef must start with http:// or https://, not {url!r}")
     sent = dict(headers)
@@ -75,8 +90,7 @@ def send(
 
     request = Request(url, data=data, headers=sent, method=method)
     try:
-        with opener().open(request, timeout=timeout_s) as response:
-            return response.read(), {name.lower(): value for name, value in response.headers.items()}
+        response = opener().open(request, timeout=timeout_s)
     except HTTPError as exc:
         with exc:
             text = exc.read().decode(errors="replace")
@@ -87,6 +101,7 @@ def send(
                     "address: give the client the address that answers"
                 )
             raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
+    return response, {name.lower(): value for name, value in response.headers.items()}
 
 
 #: The seconds for which a wait reads on while no read is answered, when it is told no other number.

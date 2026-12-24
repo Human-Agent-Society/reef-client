@@ -23,7 +23,9 @@ ALLOWED = {
     "headers": {"_version"},
     "report_schema": {"errors"},
     # ``_http`` loads ``_redirects``, and ``urllib.request`` with it, at the first call that is sent.
-    "client": {"_http", "errors", "headers", "report_schema"},
+    # A stream is read with the fold of the wire format, which the client loads at its first streamed call.
+    "inference_stream": {"errors", "headers", "sse_frames", "stream_fold"},
+    "client": {"_http", "errors", "headers", "inference_stream", "report_schema"},
     "skill": {"_http", "headers"},
     "recipe": {"_http", "errors", "task_archive"},
     # The wire format: frames, then the fold; ``provider_protocol`` gives the names of both.

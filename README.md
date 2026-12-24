@@ -155,6 +155,21 @@ for step in range(3):
   that failure only when the reads have failed for `outage_s` seconds in a
   row (600 by default; `outage_s=0` raises the first). A failure that will
   not pass, such as 404, and a failure of the first read end the wait at once.
+- `inference_stream(scenario, path, payload)` is the same call as a stream.
+  Iterate it for the events as they arrive, each a JSON object of the
+  route's protocol (Chat Completions, Responses or Anthropic Messages); the
+  stream then has the whole answer as `completion`, the one that the call
+  returns without streaming, and the receipt as `agent_record_id`. No
+  provider SDK is needed. An event that says the stream failed raises
+  `ReefClientError`. Use it in a `with` block, which closes the connection:
+
+  ```python
+  with reef.inference_stream(scenario, "/v1/chat/completions", request) as stream:
+      for chunk in stream:
+          for choice in chunk["choices"]:
+              print(choice["delta"].get("content") or "", end="")
+  reef.report(scenario, {"score": 1.0}, references=[stream.agent_record_id])
+  ```
 - `report(..., check=True)` checks the body against the scenario's
   `report_schema` (`contract(scenario)`) before it sends it, and raises
   `ReportCheckError` (HTTP status 400) that names the field, such as
