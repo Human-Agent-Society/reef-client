@@ -20,7 +20,7 @@ import pytest
 
 from reef_client.relay import Relay
 from reef_client.serve import CaptureStore, ServeConfig, ServeServer, build_handler, main
-from reef_client.upstream import UpstreamPool, has_input
+from reef_client.upstream import UpstreamPool, announced_idle_s, has_input
 
 COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
 EVENTS = (
@@ -69,6 +69,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         if self.path == "/v1/close":
             self.send_header("Connection", "close")
+        if self.path.startswith("/v1/keep/"):
+            self.send_header("Keep-Alive", f"timeout={self.path.rsplit('/', 1)[1]}, max=100")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
@@ -366,3 +368,37 @@ def test_the_command_line_takes_the_time_and_zero_for_none(monkeypatch: pytest.M
 
 def test_a_relay_without_a_pool_is_the_one_before() -> None:
     assert Relay.__init__.__kwdefaults__["pool"] is None
+
+
+@pytest.mark.parametrize(
+    ("header", "seconds"),
+    [
+        ("timeout=5", 4.0),
+        ("timeout=5, max=100", 4.0),
+        ("max=100, timeout = 75", 74.0),
+        ('Timeout="20"', 19.0),
+        ("timeout=1", 0.0),
+        ("timeout=0", 0.0),
+        ("max=100", None),
+        ("read_timeout=5x", None),
+        ("timeout=soon", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_the_time_that_an_upstream_names_for_a_waiting_connection(header: str | None, seconds: float | None) -> None:
+    assert announced_idle_s(header) == seconds
+
+
+def test_a_connection_waits_no_longer_than_its_upstream_keeps_it(sidecar: Sidecar) -> None:
+    assert sidecar.pool is not None
+    before = time.monotonic()
+    assert sidecar.call("POST", "/v1/keep/5")[0] == 200
+    until = sidecar.pool.waiting[0][0]
+    assert 3.9 <= until - before <= 4.5  # a second less than the upstream said, and not the pool's 30
+    assert sidecar.call("POST", "/v1/keep/600")[0] == 200
+    assert Upstream.connections == 1
+    assert sidecar.pool.waiting[0][0] - time.monotonic() <= 30.0  # never longer than the pool's own time
+    # An upstream that keeps a connection for a second keeps it for no time that a call can count on.
+    assert sidecar.call("POST", "/v1/keep/1")[0] == 200
+    assert len(sidecar.pool) == 0

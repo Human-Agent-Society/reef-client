@@ -6,7 +6,8 @@ connection of the call before is nearly always there to take.
 
 A kept connection can be closed by the upstream at any time, which the pool cannot prevent and three rules bound.
 It hands out no connection that has waited longer than ``idle_s``, which should be below the time after which the
-upstream closes one. It hands out none that has something to read: an upstream that closed, and what stands between,
+upstream closes one; an upstream that names that time (``Keep-Alive: timeout=5``) shortens the wait of its
+connection to a second less. It hands out none that has something to read: an upstream that closed, and what stands between,
 says so on the connection, and nothing else arrives on one that waits. The third rule is the relay's: a request
 that such a connection did not take is sent again on a new one, and a request that it may have taken is not, unless
 its method says that a second one does no harm (``REPLAYABLE``).
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import re
 import select
 import socket
 import threading
@@ -27,7 +29,19 @@ REPLAYABLE = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 IDLE_S = 30.0
 MAX_IDLE = 16
 
+#: The seconds by which a connection leaves the pool before the time that its upstream named: the upstream counts
+#: from its own clock, and a request needs time to arrive.
+KEEP_ALIVE_MARGIN_S = 1.0
+_TIMEOUT = re.compile(r"(?:^|[,;\s])timeout\s*=\s*\"?(\d{1,9})", re.IGNORECASE)
+
 Origin = tuple[str, str, int]
+
+
+def announced_idle_s(keep_alive: str | None) -> float | None:
+    """The seconds for which the upstream keeps a waiting connection, from its ``Keep-Alive`` header, less
+    ``KEEP_ALIVE_MARGIN_S``; None when the header names no time."""
+    found = _TIMEOUT.search(keep_alive or "")
+    return None if found is None else max(int(found.group(1)) - KEEP_ALIVE_MARGIN_S, 0.0)
 
 
 def has_input(sock: socket.socket) -> bool:
@@ -74,7 +88,7 @@ class UpstreamPool:
         self.idle_s = idle_s
         self.lock = threading.Lock()
         self.closed = False
-        # Oldest first, each with the time it came back.
+        # In the order they came back, each with the time at which it has waited too long.
         self.waiting: list[tuple[float, Origin, http.client.HTTPConnection]] = []
 
     def __len__(self) -> int:
@@ -82,12 +96,10 @@ class UpstreamPool:
             return len(self.waiting)
 
     def expired(self, now: float) -> list[http.client.HTTPConnection]:
-        """Remove and return the connections that have waited longer than ``idle_s``. The caller holds the lock."""
-        count = 0
-        while count < len(self.waiting) and now - self.waiting[count][0] >= self.idle_s:
-            count += 1
-        gone = [connection for _, _, connection in self.waiting[:count]]
-        del self.waiting[:count]
+        """Remove and return the connections that have waited too long. The caller holds the lock."""
+        gone = [connection for until, _, connection in self.waiting if until <= now]
+        if gone:
+            self.waiting = [entry for entry in self.waiting if entry[0] > now]
         return gone
 
     def take(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection | None:
@@ -108,19 +120,22 @@ class UpstreamPool:
             close_quietly(connection)
         return found
 
-    def give(self, connection: http.client.HTTPConnection) -> None:
+    def give(self, connection: http.client.HTTPConnection, idle_s: float | None = None) -> None:
         """Keep ``connection`` for the next call to its upstream. The caller has read its answer to the end, and
-        the upstream did not say that it closes the connection."""
+        the upstream did not say that it closes the connection. ``idle_s`` is the time that the upstream keeps it,
+        when it named one (``announced_idle_s``): the connection waits no longer than that, and is closed now when
+        that is no time at all."""
         if connection.sock is None:
             return
+        idle_s = self.idle_s if idle_s is None else min(idle_s, self.idle_s)
         gone = []
         with self.lock:
-            if self.closed:
+            if self.closed or idle_s <= 0:
                 gone.append(connection)
             else:
                 now = time.monotonic()
                 gone = self.expired(now)
-                self.waiting.append((now, origin_of(connection), connection))
+                self.waiting.append((now + idle_s, origin_of(connection), connection))
                 if len(self.waiting) > self.max_idle:
                     gone.append(self.waiting.pop(0)[2])
         for other in gone:
@@ -136,4 +151,12 @@ class UpstreamPool:
             close_quietly(connection)
 
 
-__all__ = ["IDLE_S", "MAX_IDLE", "REPLAYABLE", "UpstreamPool", "has_input"]
+__all__ = [
+    "IDLE_S",
+    "KEEP_ALIVE_MARGIN_S",
+    "MAX_IDLE",
+    "REPLAYABLE",
+    "UpstreamPool",
+    "announced_idle_s",
+    "has_input",
+]

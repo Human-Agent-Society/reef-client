@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
-from reef_client.upstream import REPLAYABLE, UpstreamPool
+from reef_client.upstream import REPLAYABLE, UpstreamPool, announced_idle_s
 
 if TYPE_CHECKING:
     import ssl
@@ -469,7 +469,7 @@ class Relay:
             and response.isclosed()
             and not response.will_close
         ):
-            self.pool.give(self.upstream_connection)
+            self.pool.give(self.upstream_connection, announced_idle_s(response.getheader("Keep-Alive")))
             self.upstream_connection = None
 
     def connect(self, scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
