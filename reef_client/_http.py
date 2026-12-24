@@ -50,9 +50,9 @@ def send(
     """Send one request and return the answer's bytes and its headers, their names in lower case.
 
     ``body`` goes as JSON with its ``Content-Type``. An answer of 400 or more raises ``ReefClientError``, and so
-    does a redirect that the client does not follow (``reef_client._redirects.SameOriginRedirects``); a connection that fails raises the
-    ``OSError`` of ``urllib``. ``ValueError`` for an address that is not ``http`` or ``https``: ``urllib`` would
-    open a file or an FTP address too.
+    does a redirect that the client does not follow (``reef_client._redirects.SameOriginRedirects``); a connection
+    that fails raises the ``OSError`` of ``urllib``. ``ValueError`` for an address that is not ``http`` or
+    ``https``: ``urllib`` would open a file or an FTP address too.
     """
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"the address of Reef must start with http:// or https://, not {url!r}")
