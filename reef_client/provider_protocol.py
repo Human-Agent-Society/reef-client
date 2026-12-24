@@ -29,6 +29,7 @@ can use them without the ``reef`` package.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from reef_client.sse_frames import (
     SSEFrameDecoder,
@@ -102,7 +103,8 @@ def usage_of(response: object) -> dict[str, int] | None:
     def count(*keys: str) -> int | None:
         for key in keys:
             value = usage.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # JSON as Python reads it can hold NaN and infinity, which are no count.
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
                 return int(value)
         return None
 

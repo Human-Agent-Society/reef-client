@@ -398,7 +398,7 @@ class HarnessInstall:
 
     def run(self, agent_args: Sequence[str]) -> int:
         """Sync, run the agent on the layer with ``agent_args`` added, and when it exits send what the session changed
-        from a process of its own; the agent's exit status.
+        from a process of its own; the agent's exit status, as a shell gives it.
 
         The sync before the agent waits ``RUN_SYNC_TIMEOUT_S`` for each answer, and is skipped while the send after
         an earlier session still runs; a sync that cannot finish keeps the files, and the agent runs on them. The send
@@ -450,7 +450,9 @@ class HarnessInstall:
                     start_new_session=True,
                 )
             print(f"sending {', '.join(changed)} to Reef in the background", file=sys.stderr)
-        return status
+        # An agent that a signal ended has the status that a shell gives such a command, 128 and the signal: the
+        # negative number of ``subprocess`` would leave this command as another status.
+        return status if status >= 0 else 128 - status
 
 
 def failure_text(exc: ReefClientError | OSError) -> str:

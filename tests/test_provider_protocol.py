@@ -307,3 +307,14 @@ def test_serve_captures_a_call_on_a_route_with_a_query() -> None:
     assert turn["path"] == "/v1/messages?beta=true"
     assert turn["receipt"] == "r1"
     assert turn["response"]["content"] == [{"type": "text", "text": "hi"}]
+
+
+def test_the_usage_of_each_dialect_is_read_and_a_number_that_is_no_count_is_none() -> None:
+    from reef_client.provider_protocol import usage_of
+
+    assert usage_of({"usage": {"prompt_tokens": 3, "completion_tokens": 5}}) == {"input_tokens": 3, "output_tokens": 5}
+    assert usage_of({"usage": {"input_tokens": 3.0}}) == {"input_tokens": 3, "output_tokens": 0}
+    assert usage_of({"usage": None}) is None and usage_of([]) is None and usage_of({"usage": {"other": 1}}) is None
+    # Python reads NaN and Infinity as JSON numbers: they are no count, and they raised from ``int``.
+    assert usage_of(json.loads('{"usage": {"prompt_tokens": NaN, "completion_tokens": Infinity}}')) is None
+    assert usage_of({"usage": {"prompt_tokens": True, "output_tokens": 2}}) == {"input_tokens": 0, "output_tokens": 2}
