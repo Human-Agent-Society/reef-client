@@ -229,6 +229,12 @@ class ServeHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         self.handle_request()
 
+    def do_HEAD(self) -> None:
+        self.handle_request()
+
+    def do_OPTIONS(self) -> None:
+        self.handle_request()
+
     def handle_request(self) -> None:
         """Answer a control endpoint, else forward the request; a ``RequestRefusedError`` is the answer of either."""
         split = urlsplit(self.path)
