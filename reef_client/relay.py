@@ -219,7 +219,10 @@ class Relay:
         while True:
             with self.writing:
                 silent_s = time.monotonic() - self.last_write
-            if self.body_ended.wait(max(interval - silent_s, 0.001)):
+            # Sleep until the stream will have been silent for the interval. When it already has, and the last
+            # look wrote nothing (the upstream stopped inside an event), look again a whole interval later: the
+            # thread never spins while it has nothing to write.
+            if self.body_ended.wait(interval - silent_s if silent_s < interval else interval):
                 return
             with self.writing:
                 if self.body_ended.is_set() or self.client_gone:

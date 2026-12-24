@@ -157,3 +157,26 @@ def test_a_heartbeat_must_be_positive() -> None:
         ServeConfig(upstream="http://127.0.0.1:1", heartbeat_s=0)
     with pytest.raises(ValueError, match="positive"):
         Relay(None, heartbeat_s=-1)  # type: ignore[arg-type]
+
+
+def test_the_heartbeat_sleeps_a_whole_interval_while_the_upstream_is_inside_an_event() -> None:
+    class Ended:
+        """Stands in for the event that ends the body: it records each wait and ends the second one."""
+
+        def __init__(self) -> None:
+            self.waits: list[float] = []
+
+        def wait(self, timeout: float) -> bool:
+            self.waits.append(timeout)
+            return len(self.waits) == 2
+
+        def is_set(self) -> bool:
+            return False
+
+    relay = Relay(None, heartbeat_s=5.0)  # type: ignore[arg-type]
+    relay.body_ended = Ended()  # type: ignore[assignment]
+    # Silent for far longer than the interval, and not between two events: nothing to write, and no short sleep.
+    relay.last_write = time.monotonic() - 60
+    relay.between_events = False
+    relay.beat()
+    assert relay.body_ended.waits == [5.0, 5.0]
