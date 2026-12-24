@@ -229,11 +229,20 @@ class ServeHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         self.handle_request()
 
+    def do_HEAD(self) -> None:
+        self.handle_request()
+
+    def do_OPTIONS(self) -> None:
+        self.handle_request()
+
     def handle_request(self) -> None:
         """Answer a control endpoint, else forward the request; a ``RequestRefusedError`` is the answer of either."""
         split = urlsplit(self.path)
         self.body_read = False
         try:
+            if not split.path.startswith("/"):
+                # ``OPTIONS *`` asks about the server, not about a route: there is no path to forward.
+                raise RequestRefusedError(400, f"the request must name a path, not {self.path!r}")
             if split.path in CONTROL_PATHS or split.path.startswith("/_sessions/"):
                 self.control(split.path)
             else:

@@ -201,7 +201,8 @@ class Relay:
         """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one.
 
         ``Server`` and ``Date`` are the upstream's when ``headers`` hold them, and this server's own otherwise: an
-        answer has one of each.
+        answer has one of each. The answer to a HEAD has the head of the answer to a GET, and ``write`` then writes
+        no byte of its body.
         """
         headers = list(headers)
         given = {name.lower() for name, _ in headers}
@@ -213,7 +214,9 @@ class Relay:
             self.client.send_header("Date", self.client.date_time_string())
         for name, value in headers:
             self.client.send_header(name, value)
-        if length is None:
+        if status < 200 or status in (204, 304):
+            pass  # an answer that never has a body says nothing about one (RFC 9110, 8.6)
+        elif length is None:
             self.client.send_header("Transfer-Encoding", "chunked")
         else:
             self.client.send_header("Content-Length", str(length))
@@ -244,6 +247,8 @@ class Relay:
         with self.writing:
             if self.client_gone:
                 return False
+            if self.client.command == "HEAD":
+                return True  # the answer to a HEAD ends with its head
             try:
                 self.client.wfile.write(data)
             except ConnectionError:
@@ -377,6 +382,12 @@ class Relay:
             keep_alive(conn.sock)
             conn.request(method, target, body=body, headers=dict(headers))
             response = conn.getresponse()
+            if response.status < 200:
+                # ``http.client`` reads past a 100 alone, and gives any other interim answer, such as 103 Early
+                # Hints, as the whole answer: the client would then wait for one that never comes.
+                raise http.client.HTTPException(
+                    f"the upstream answered {response.status}, an interim answer that the relay cannot read past"
+                )
         except Exception as exc:
             message = f"reef-client serve: {exc}"
             if self.sse_head_sent:
@@ -454,7 +465,12 @@ class Relay:
         # No head went out early, so the client gets the upstream's own status and body: a refusal keeps its status,
         # and a client that asked for a stream without ``early_sse_head`` gets the buffered answer as the upstream
         # wrote it.
-        self.send_head(response.status, end_to_end_headers(response.getheaders()), length=len(payload))
+        length: int | None = len(payload)
+        if self.client.command == "HEAD" and not payload:
+            # The upstream sent no body, and said how long the one of a GET is, or that it has no length.
+            declared = response_headers.get("content-length", "")
+            length = int(declared) if declared.isdecimal() else None
+        self.send_head(response.status, end_to_end_headers(response.getheaders()), length=length)
         self.write(payload)
         return exchange
 

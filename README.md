@@ -81,7 +81,8 @@ import package is the inner [`reef_client/`](reef_client) directory:
   events, so a proxy that closes an idle connection keeps it open. The
   connection to the upstream is probed each minute while it is silent (TCP
   keepalive), so a NAT or a load balancer does not forget it while the model
-  thinks, and each write to the agent leaves at once (`TCP_NODELAY`). Its
+  thinks, and each write to the agent leaves at once (`TCP_NODELAY`). It
+  relays `HEAD` and `OPTIONS` too, a `HEAD` without a body. Its
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
   its own routes uses alone (`Relay`, `Exchange`), and its capture store is
   [`capture.py`](reef_client/capture.py).
