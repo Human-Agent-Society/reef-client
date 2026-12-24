@@ -20,7 +20,7 @@ from reef_client._http import (
     send,
     with_query,
 )
-from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO
+from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO, call_headers
 from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
 
 if TYPE_CHECKING:
@@ -268,8 +268,20 @@ class ReefClient:
         recipe: str | None = None,
         artifact_version: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        session_key: str | None = None,
+        parent: str | None = None,
+        tags: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """POST a model call on the route ``path``, such as ``/v1/chat/completions``, and return its answer."""
+        """POST a model call on the route ``path``, such as ``/v1/chat/completions``, and return its answer.
+
+        Three arguments say where the call stands, each as the header that Reef reads
+        (``reef_client.headers.call_headers``). ``session_key`` names the conversation: Reef keeps the calls of one
+        key on one artifact while the scenario splits its traffic. ``parent`` is the receipt of the call that this
+        one follows, which Reef keeps in the record and uses to link the two. ``tags`` are names and values that
+        Reef keeps in the record, under ``metadata.tags``, and does not read. Each wins over the same header in
+        ``extra_headers``; ``ValueError`` for a value that no header carries.
+        """
+        extra_headers = with_call_headers(extra_headers, session_key, parent, tags)
         return self.post(
             path, scenario, payload, recipe=recipe, artifact_version=artifact_version, extra_headers=extra_headers
         )[0]
@@ -283,11 +295,15 @@ class ReefClient:
         recipe: str | None = None,
         artifact_version: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        session_key: str | None = None,
+        parent: str | None = None,
+        tags: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """``inference``, with the receipt of the call: the record ID that a report references.
 
         ``ReefClientError`` with status 502 when the answer names no receipt.
         """
+        extra_headers = with_call_headers(extra_headers, session_key, parent, tags)
         body, headers = self.post(
             path, scenario, payload, recipe=recipe, artifact_version=artifact_version, extra_headers=extra_headers
         )
@@ -303,6 +319,9 @@ class ReefClient:
         payload: Mapping[str, Any],
         *,
         extra_headers: Mapping[str, str] | None = None,
+        session_key: str | None = None,
+        parent: str | None = None,
+        tags: Mapping[str, str] | None = None,
     ) -> InferenceStream:
         """POST a model call on the route ``path`` as a stream, and return it once Reef has answered its head.
 
@@ -317,7 +336,9 @@ class ReefClient:
         A chat stream names its usage only when the payload asks for it (``stream_options``,
         ``include_usage``). ``ReefClientError`` when Reef refuses the call, here, or when an event of the stream
         says that it failed, in the iteration. ``reef_client.inference_stream.InferenceStream`` has the rest.
+        ``session_key``, ``parent`` and ``tags`` are those of ``inference``.
         """
+        extra_headers = with_call_headers(extra_headers, session_key, parent, tags)
         from reef_client.inference_stream import InferenceStream  # here, so a client that never streams loads no fold
 
         sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
@@ -456,6 +477,18 @@ class ReefClient:
         headers = merged_headers(bearer(self.token), extra_headers)
         body, _ = send("GET", f"{self.service_url}{path}", headers=headers, timeout_s=self.timeout_s)
         return json_answer(body)
+
+
+def with_call_headers(
+    extra_headers: Mapping[str, str] | None,
+    session_key: str | None,
+    parent: str | None,
+    tags: Mapping[str, str] | None,
+) -> Mapping[str, str] | None:
+    """``extra_headers`` with the headers of the three arguments of a model call, which win over the same header
+    there; ``extra_headers`` itself when the call names none of the three."""
+    named = call_headers(session_key=session_key, parent=parent, tags=tags)
+    return merged_headers(named, extra_headers) if named else extra_headers
 
 
 def warn_ignored(name: str, instead: str) -> None:

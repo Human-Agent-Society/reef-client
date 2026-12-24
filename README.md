@@ -170,6 +170,11 @@ for step in range(3):
               print(choice["delta"].get("content") or "", end="")
   reef.report(scenario, {"score": 1.0}, references=[stream.agent_record_id])
   ```
+- A model call says where it stands with three arguments, which Reef
+  reads as headers: `session_key` names its conversation, so its calls stay
+  on one artifact while a scenario splits its traffic; `parent` is the
+  receipt of the call it follows; and `tags` are names and values that Reef
+  keeps in the record (`metadata.tags`), such as `tags={"client": "ada"}`.
 - `report(..., check=True)` checks the body against the scenario's
   `report_schema` (`contract(scenario)`) before it sends it, and raises
   `ReportCheckError` (HTTP status 400) that names the field, such as
