@@ -109,3 +109,10 @@ def test_an_interim_answer_that_the_relay_cannot_read_past_is_a_502(port: int) -
     """Not the interim answer as the whole one, after which the client waits for an answer that never comes."""
     answer = exchange(port, "GET /103")
     assert answer.startswith(b"HTTP/1.1 502 Bad Gateway\r\n") and b"answered 103" in answer and SESSIONS in answer
+
+
+def test_a_request_that_names_no_path_is_a_400(port: int) -> None:
+    """``OPTIONS *`` has no path to add to the upstream's: it is refused, not forwarded to a path that nobody named."""
+    answer = exchange(port, "OPTIONS *")
+    assert answer.startswith(b"HTTP/1.1 400 ") and b"must name a path" in answer
+    assert answer.count(b"HTTP/1.1 ") == 1  # the refusal closes the connection
