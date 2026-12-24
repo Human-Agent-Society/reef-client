@@ -24,6 +24,9 @@ CALLS_FILE = Path("/logs/verifier/judge/calls.jsonl")
 MAX_CALLS_FILE_BYTES = 32 * 1024 * 1024
 #: The longest ``label`` of a call, in characters.
 MAX_LABEL_CHARACTERS = 200
+#: The deepest nesting of the objects and lists of a call. Every Python reads JSON of this depth; a model call has
+#: a few levels.
+MAX_NESTING = 200
 #: The longest wait for the lock of another writer, in seconds.
 LOCK_WAIT_SECONDS = 30.0
 
@@ -31,6 +34,23 @@ LOCK_WAIT_SECONDS = 30.0
 def open_no_link(path: str, flags: int) -> int:
     """Open ``path`` for ``open``, but raise ``OSError`` when it is a symbolic link."""
     return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
+def nests_deeper(value: object, limit: int) -> bool:
+    """Whether the objects and lists of ``value`` nest deeper than ``limit`` levels. It walks without recursion, so
+    no depth stops it."""
+    level: list[object] = [value]
+    for _ in range(limit + 1):
+        below: list[object] = []
+        for item in level:
+            if isinstance(item, Mapping):
+                below.extend(item.values())
+            elif isinstance(item, (list, tuple)):
+                below.extend(item)
+        if not below:
+            return False
+        level = below
+    return True
 
 
 def append_verifier_call(
@@ -59,7 +79,7 @@ def append_verifier_call(
     function does not count them.
 
     ``TypeError`` or ``ValueError``: a value is not as above, or JSON cannot hold a body, as with bytes, NaN, infinity,
-    a lone surrogate or lists that nest too deep. The file does not change. ``OSError``: the file cannot be written, it
+    a lone surrogate or objects and lists that nest deeper than ``MAX_NESTING`` levels. The file does not change. ``OSError``: the file cannot be written, it
     is a symbolic link, which Reef does not read, its file system has no locks, or another process held the lock for
     ``LOCK_WAIT_SECONDS`` (``TimeoutError``). The calls are only for people to read, so catch these errors where the
     score must not depend on them.
@@ -94,6 +114,10 @@ def append_verifier_call(
         "path": path,
         "label": label,
     }
+    if nests_deeper(call, MAX_NESTING):
+        # Counted here, not left to ``json.dumps``: where that gives up depends on the Python that runs it, from
+        # about 1,000 levels on 3.10 to more than 100,000 on 3.14, and Reef reads the line with its own.
+        raise ValueError(f"request or response nests deeper than {MAX_NESTING} levels")
     try:
         # Reef keeps UTF-8 text, so it cannot keep a lone surrogate. The escapes of the line would hide one.
         json.dumps(call, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -131,4 +155,4 @@ def append_verifier_call(
     return True
 
 
-__all__ = ["CALLS_FILE", "append_verifier_call"]
+__all__ = ["CALLS_FILE", "MAX_NESTING", "append_verifier_call"]
