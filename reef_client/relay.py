@@ -501,7 +501,7 @@ class Relay:
                 self.reply_error(502, message)
             return Exchange(502, None, receipt, time.monotonic() - started, response_headers, error=message)
         completion: Any = None
-        with contextlib.suppress(ValueError):  # not JSON, or not UTF-8
+        with contextlib.suppress(ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deep
             completion = json.loads(payload)
         exchange = Exchange(
             response.status, completion, receipt, time.monotonic() - started, response_headers, payload

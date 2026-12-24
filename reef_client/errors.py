@@ -43,7 +43,7 @@ class ReefClientError(RuntimeError):
         """Set ``code``, ``message``, ``retryable`` and ``request_id`` from ``body``."""
         try:
             answer = json.loads(self.body)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deep
             coded = CODED_TEXT.fullmatch(self.body)
             if coded is not None:
                 self.code, self.message = coded.groups()

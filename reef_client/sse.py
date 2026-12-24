@@ -23,7 +23,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from reef_client.sse_frames import SSEFrameDecoder, frame_values
-from reef_client.stream_fold import CHOICE_FIELDS, CHUNK_FIELDS, MESSAGE_EVENTS, StreamFold, added_up
+from reef_client.stream_fold import (
+    CHOICE_FIELDS,
+    CHUNK_FIELDS,
+    MESSAGE_EVENTS,
+    StreamFold,
+    added_up,
+    object_of,
+    objects,
+)
 
 #: The message fields that carry a model's reasoning text: vLLM writes ``reasoning``, and others ``reasoning_content``.
 #: Both directions carry them as they carry any other field; the name stays for callers of 0.4.1.
@@ -64,8 +72,10 @@ def synthesize_sse_events(
     def emit_delta(delta: dict[str, Any], index: int) -> None:
         emit(choices=[{"index": index, "delta": delta, "finish_reason": None}])
 
-    for index, choice in enumerate(payload.get("choices", [])):
-        message = choice.get("message") or {}
+    # ``objects`` and ``object_of``: an answer that is JSON but not a chat completion, with another value where a
+    # completion has a list or an object, gives the events of what it does hold.
+    for index, choice in enumerate(objects(payload.get("choices"))):
+        message = object_of(choice.get("message"))
         emit_delta({"role": message.get("role", "assistant")}, index)
         # Every field the stream has no rule for, under the upstream's own name: an agent that never receives a
         # reasoning model's thinking cannot send it back, and the model then reads a history of its own empty turns.
@@ -75,8 +85,8 @@ def synthesize_sse_events(
         content = message.get("content")
         if content:
             emit_delta({"content": content}, index)
-        for call_index, call in enumerate(message.get("tool_calls") or []):
-            function = call.get("function") or {}
+        for call_index, call in enumerate(objects(message.get("tool_calls"))):
+            function = object_of(call.get("function"))
             call_delta = {
                 "index": call_index,
                 "id": call.get("id"),

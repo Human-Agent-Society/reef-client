@@ -257,11 +257,11 @@ class StreamFold:
         self.usage: dict[str, Any] | None = None
         self.extra: dict[str, Any] = {}
         #: Each choice by index. A field that adds up is a ``StreamedField`` in its ``fields`` and ``choice``.
-        self.choices: dict[int, dict[str, Any]] = {}
+        self.choices: dict[int | float | str, dict[str, Any]] = {}
         # Responses
         self.terminal_response: dict[str, Any] | None = None
         self.last_response: dict[str, Any] | None = None
-        self.output_items: dict[int, dict[str, Any]] = {}
+        self.output_items: dict[int | float | str, dict[str, Any]] = {}
         self.output_text: list[str] = []
         # Anthropic Messages
         self.message: dict[str, Any] | None = None
@@ -275,6 +275,8 @@ class StreamFold:
         if isinstance(reef, Mapping) and isinstance(reef.get("agent_record_id"), str):
             self.agent_record_id = reef["agent_record_id"]
         kind = event.get("type")
+        if not isinstance(kind, str):
+            kind = None  # no type that this fold knows: the event is read as a chat chunk
         if kind == "error" or event.get("error") is not None:
             self.error = dict(event)
         if kind == "error":
@@ -296,10 +298,15 @@ class StreamFold:
         for field, value in chunk.items():
             if field not in CHUNK_FIELDS and value is not None:
                 self.extra[field] = value
-        for choice in chunk.get("choices") or []:
+        # This loop runs for each token of a reply. A chunk as its dialect has it passes each check below by the
+        # class of its value alone; ``objects``, ``object_of`` and ``index_of`` say what the checks are for.
+        choices = chunk.get("choices")
+        for choice in choices if choices.__class__ is list else items_of(choices):
+            if choice.__class__ is not dict and not isinstance(choice, Mapping):
+                continue
             index = choice.get("index", 0)
             slot = self.choices.setdefault(
-                index,
+                index if index.__class__ is int else index_of(choice),
                 {
                     "role": None,
                     "content": [],
@@ -310,7 +317,9 @@ class StreamFold:
                     "choice": {},
                 },
             )
-            delta = choice.get("delta") or {}
+            delta = choice.get("delta")
+            if delta.__class__ is not dict:
+                delta = object_of(delta)
             if delta.get("role"):
                 slot["role"] = delta["role"]
             if isinstance(delta.get("content"), str):
@@ -328,19 +337,33 @@ class StreamFold:
                 if field == "logprobs" and field not in slot["choice"]:
                     slot["choice"][field] = LogprobsSum()
                 add_to_field(slot["choice"], field, value)
-            for call in delta.get("tool_calls") or []:
+            calls = delta.get("tool_calls")
+            for call in calls if calls.__class__ is list else items_of(calls):
+                if call.__class__ is not dict and not isinstance(call, Mapping):
+                    continue
+                index = call.get("index", 0)
                 call_slot = slot["tool_calls"].setdefault(
-                    call.get("index", 0), {"id": None, "type": None, "name": [], "arguments": []}
+                    index if index.__class__ is int else index_of(call),
+                    {"id": None, "type": None, "name": [], "arguments": []},
                 )
                 if call.get("id"):
                     call_slot["id"] = call["id"]
                 if call.get("type"):
                     call_slot["type"] = call["type"]
-                function = call.get("function") or {}
-                if function.get("name"):
-                    call_slot["name"].append(function["name"])
-                if function.get("arguments"):
-                    call_slot["arguments"].append(function["arguments"])
+                function = call.get("function")
+                if function.__class__ is not dict:
+                    function = object_of(function)
+                # The name and the arguments are text that adds up: a value of another type is no part of it.
+                name = function.get("name")
+                if name and isinstance(name, str):
+                    call_slot["name"].append(name)
+                arguments = function.get("arguments")
+                if arguments:
+                    if isinstance(arguments, str):
+                        call_slot["arguments"].append(arguments)
+                    elif isinstance(arguments, Mapping):
+                        # Arguments sent as an object, where the dialect has its JSON text: the text of that object.
+                        call_slot["arguments"].append(json.dumps(arguments))
             if choice.get("finish_reason"):
                 slot["finish_reason"] = choice["finish_reason"]
 
@@ -354,13 +377,14 @@ class StreamFold:
         elif kind == "response.output_text.delta" and isinstance(event.get("delta"), str):
             self.output_text.append(event["delta"])
         elif kind == "response.output_item.done" and isinstance(event.get("item"), dict):
-            self.output_items[event.get("output_index", len(self.output_items))] = event["item"]
+            self.output_items[index_of(event, "output_index", len(self.output_items))] = event["item"]
 
     def add_message_event(self, kind: str, event: Mapping[str, Any]) -> None:
         """Fold one Anthropic Messages event."""
         if kind == "message_start" and isinstance(event.get("message"), dict):
             self.message = dict(event["message"])
-            for index, block in enumerate(self.message.get("content") or []):
+            content = self.message.get("content")
+            for index, block in enumerate(items_of(content)):
                 if isinstance(block, dict):
                     self.blocks[index] = dict(block)
             return
@@ -389,7 +413,9 @@ class StreamFold:
             self.blocks[index] = dict(event["content_block"])
         elif kind == "content_block_delta" and isinstance(event.get("delta"), dict):
             delta = event["delta"]
-            block = self.blocks.setdefault(index, {"type": BLOCK_TYPE_OF_DELTA.get(delta.get("type"), "text")})
+            delta_type = delta.get("type")
+            block_type = BLOCK_TYPE_OF_DELTA.get(delta_type, "text") if isinstance(delta_type, str) else "text"
+            block = self.blocks.setdefault(index, {"type": block_type})
             for field, value in delta.items():
                 if field == "type" or value is None:
                     continue
@@ -418,7 +444,7 @@ class StreamFold:
         block = dict(block)
         try:
             block["input"] = json.loads(text) if text else {}
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # not JSON, or nested deeper than the reader goes
             block.pop("input", None)
             block["partial_json"] = text
         return block
@@ -441,7 +467,7 @@ class StreamFold:
         if self.terminal_response is not None:
             return self.terminal_response
         if self.last_response is not None or self.output_items or self.output_text:
-            items = [self.output_items[index] for index in sorted(self.output_items)]
+            items = [self.output_items[index] for index in in_order(self.output_items)]
             if self.output_text and not any(
                 item.get("type") == "message" and item.get("role") == "assistant" for item in items
             ):
@@ -460,11 +486,11 @@ class StreamFold:
             for index, parts in self.partial_json.items():
                 blocks[index] = self.with_tool_input(blocks[index], parts)
             base = self.message if self.message is not None else {"type": "message", "role": "assistant"}
-            return {**base, "content": [summed_fields(blocks[index]) for index in sorted(blocks)]}
+            return {**base, "content": [summed_fields(blocks[index]) for index in in_order(blocks)]}
         if not self.choices and self.usage is None:
             return self.error
         choices = []
-        for index in sorted(self.choices):
+        for index in in_order(self.choices):
             slot = self.choices[index]
             message: dict[str, Any] = {"role": slot["role"] or "assistant", "content": "".join(slot["content"])}
             message.update({field: value for field, value in summed_fields(slot["fields"]).items() if value != ""})
@@ -477,7 +503,7 @@ class StreamFold:
                         "type": call_slot["type"] or "function",
                         "function": {"name": "".join(call_slot["name"]), "arguments": "".join(call_slot["arguments"])},
                     }
-                    for _, call_slot in sorted(slot["tool_calls"].items())
+                    for call_slot in (slot["tool_calls"][at] for at in in_order(slot["tool_calls"]))
                 ]
             choices.append(
                 {
@@ -498,6 +524,36 @@ class StreamFold:
         if self.usage is not None:
             completion["usage"] = self.usage
         return completion
+
+
+def objects(value: Any) -> list[Mapping[str, Any]]:
+    """The objects of ``value`` when it is a list, and none for any other value: a stream can hold a value of
+    another type where its dialect has a list of objects, and such a value costs its own content, never the fold."""
+    return [item for item in items_of(value) if isinstance(item, Mapping)]
+
+
+def items_of(value: Any) -> Sequence[Any]:
+    """``value`` when it is a list or a tuple, which a caller that builds its events in Python may give, else no
+    item."""
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def object_of(value: Any) -> Mapping[str, Any]:
+    """``value`` when it is an object, else an empty one."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def index_of(item: Mapping[str, Any], name: str = "index", default: int = 0) -> int | float | str:
+    """The index ``name`` of ``item``: its number or its text, or ``default`` when it has none or a value of another
+    type. The items of one index add up, and ``in_order`` sorts the indexes."""
+    value = item.get(name, default)
+    return value if isinstance(value, (int, float, str)) else default
+
+
+def in_order(indexes: Iterable[Any]) -> list[Any]:
+    """``indexes`` as ``index_of`` gives them, sorted: the numbers by their value, then the texts. A stream that
+    numbers its items with both still folds."""
+    return sorted(indexes, key=lambda index: (isinstance(index, str), index))
 
 
 def fold_stream(events: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -524,6 +580,11 @@ __all__ = [
     "add_to_field",
     "added_up",
     "fold_stream",
+    "in_order",
+    "index_of",
+    "items_of",
     "merge_reasoning_details",
+    "object_of",
+    "objects",
     "summed_fields",
 ]
