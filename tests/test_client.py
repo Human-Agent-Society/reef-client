@@ -230,3 +230,62 @@ def test_the_origin_of_an_address_is_its_scheme_host_and_port():
     assert origin("http://reef.example:8900") != origin("http://reef.example")
     with pytest.raises(ValueError):
         origin("http://reef.example:port/")
+
+
+def test_the_https_handler_is_made_at_the_first_https_call_and_not_for_http(reef, monkeypatch):
+    """Making it reads the certificates of the machine, which a client of a Reef over http never needs."""
+    import urllib.request
+
+    from reef_client import _redirects
+
+    made: list[FakeHTTPS] = []
+
+    class FakeHTTPS:
+        def __init__(self) -> None:
+            made.append(self)
+            self.parents: list[object] = []
+            self.opened: list[str] = []
+
+        def add_parent(self, parent: object) -> None:
+            self.parents.append(parent)
+
+        def https_request(self, request: urllib.request.Request) -> urllib.request.Request:
+            return request
+
+        def https_open(self, request: urllib.request.Request) -> object:
+            self.opened.append(request.full_url)
+            raise OSError("no network in this test")
+
+    monkeypatch.setattr(urllib.request, "HTTPSHandler", FakeHTTPS)
+    _redirects.opener.cache_clear()
+    try:
+        reef.create_scenario("made-over-http")
+        assert made == []
+        for _ in range(2):
+            with pytest.raises(OSError, match="no network"):
+                ReefClient("https://reef.example").create_scenario("s")
+        assert len(made) == 1 and made[0].parents == [_redirects.opener()]
+        assert made[0].opened == ["https://reef.example/reef/scenarios"] * 2
+    finally:
+        _redirects.opener.cache_clear()
+
+
+def test_the_opener_handles_what_the_standard_one_does_for_http_and_https():
+    import urllib.request
+
+    from reef_client._redirects import opener
+
+    ours, standard = opener(), urllib.request.build_opener()
+    for table in ("handle_open", "handle_error", "process_request", "process_response"):
+        kinds = {
+            kind: [type(handler).__name__ for handler in handlers] for kind, handlers in getattr(ours, table).items()
+        }
+        expected = {
+            kind: [type(handler).__name__ for handler in handlers]
+            for kind, handlers in getattr(standard, table).items()
+            if kind not in ("data", "file", "ftp")
+        }
+        named = (
+            str(kinds).replace("SameOriginRedirects", "HTTPRedirectHandler").replace("HTTPSAtFirstUse", "HTTPSHandler")
+        )
+        assert named == str(expected), table

@@ -201,6 +201,10 @@ class ServeHandler(BaseHTTPRequestHandler):
     """
 
     protocol_version = "HTTP/1.1"
+    #: Each event of a stream goes out when it is written. Without this a small write waits for the client to
+    #: acknowledge the one before, which a client on another host delays by up to 40 ms: the events of a stream
+    #: then arrive late and in clumps.
+    disable_nagle_algorithm = True
     state: ServeState
     #: Whether the request at hand had its body read.
     body_read = False

@@ -314,3 +314,59 @@ def test_a_relay_that_reads_no_streams_gives_an_exchange_without_a_response() ->
     assert unread.completion is None and unread.agent_record_id is None
     # It still follows the events: the bytes of the one that has not ended.
     assert bytes(unread.decoder.buffer) == b'data: {"id"'
+
+
+def test_a_connection_sends_each_write_at_once() -> None:
+    """Each event of a stream leaves when it is written: no small write waits for the client to acknowledge the one
+    before it, which a client on another host delays by tens of milliseconds."""
+    seen: list[int] = []
+
+    class Handler(build_handler(ServeConfig(upstream="http://127.0.0.1:9"), CaptureStore())):  # type: ignore[misc]
+        def setup(self) -> None:
+            super().setup()
+            seen.append(self.connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        connection.request("GET", "/_sessions")
+        assert connection.getresponse().read()
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen and seen[0] != 0
+
+
+def test_the_upstream_connection_is_probed_while_it_is_silent(proxy, monkeypatch) -> None:
+    """A model thinks for minutes before its first byte: the system probes the connection each minute, so nothing on
+    the way forgets it, and an upstream that is gone is an error after minutes and not after the whole timeout."""
+    from reef_client import relay
+
+    port, _ = proxy
+    probed: list[tuple[int, ...]] = []
+    keep_alive = relay.keep_alive
+    TIMINGS = ("TCP_KEEPIDLE", "TCP_KEEPINTVL", "TCP_KEEPCNT")
+
+    def recorded(sock: socket.socket) -> None:
+        keep_alive(sock)
+        options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE)]
+        options += [(socket.IPPROTO_TCP, getattr(socket, name)) for name in TIMINGS if hasattr(socket, name)]
+        probed.append(tuple(sock.getsockopt(level, option) for level, option in options))
+
+    monkeypatch.setattr(relay, "keep_alive", recorded)
+    assert call(port, "POST", "/v1/chat/completions", b'{"model": "m"}')[0] == 200
+    assert len(probed) == 1 and probed[0][0] != 0
+    if all(hasattr(socket, name) for name in TIMINGS):
+        assert probed[0][1:] == (relay.KEEP_ALIVE_S, relay.KEEP_ALIVE_S, relay.KEEP_ALIVE_PROBES)
+
+
+def test_a_system_that_refuses_the_probes_still_relays() -> None:
+    from reef_client import relay
+
+    class Refusing:
+        def setsockopt(self, *_args: object) -> None:
+            raise OSError("not supported")
+
+    relay.keep_alive(Refusing())  # type: ignore[arg-type]
