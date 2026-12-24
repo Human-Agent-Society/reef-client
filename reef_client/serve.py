@@ -396,14 +396,20 @@ class ServeHandler(BaseHTTPRequestHandler):
         config = self.state.config
         # By name in lower case: a header is the same header in any case. A name that the request repeats keeps each
         # of its values, joined as RFC 9110 (5.3) joins the lines of one field; a dict of the lines would keep the
-        # last alone.
-        named: dict[str, tuple[str, str]] = {}
+        # last alone. A value that the name already has is not joined again: a client that sets ``Content-Type``
+        # twice means one type, and ``application/json, application/json`` is none.
+        lines: dict[str, tuple[str, list[str]]] = {}
         for name, value in end_to_end_headers(self.headers.items()):
-            if name.lower() in named:
-                first, values = named[name.lower()]
-                value = f"{values}{'; ' if name.lower() == 'cookie' else ', '}{value}"
-                name = first
-            named[name.lower()] = (name, value)
+            values = lines.setdefault(name.lower(), (name, []))[1]
+            if value not in values:
+                values.append(value)
+        named = {
+            lower: (
+                name,
+                ("; " if lower == "cookie" else ", ").join(value for value in values if value or len(values) == 1),
+            )
+            for lower, (name, values) in lines.items()
+        }
         stamped = ""
         if session_id and config.session_header and config.stamp_when(body_json, self.command):
             named.setdefault(config.session_header.lower(), (config.session_header, session_id))
