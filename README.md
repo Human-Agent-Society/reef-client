@@ -90,9 +90,14 @@ import package is the inner [`reef_client/`](reef_client) directory:
   thinks, and each write to the agent leaves at once (`TCP_NODELAY`). It
   relays `HEAD` and `OPTIONS` too, a `HEAD` without a body. A client that
   takes none of its answer for `--send-timeout SECONDS` (60 by default) counts
-  as gone: the call is still captured, and its thread is free. Its
+  as gone: the call is still captured, and its thread is free. A call takes
+  the upstream connection that the call before left open, so it pays no TCP
+  or TLS handshake; a connection that has waited `--upstream-idle SECONDS`
+  (30 by default, 0 for a connection per call) is closed, and a `POST` that
+  a closing upstream may have taken is never sent twice. Its
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
-  its own routes uses alone (`Relay`, `Exchange`), and its capture store is
+  its own routes uses alone (`Relay`, `Exchange`, and an `UpstreamPool` that
+  its relays share to keep upstream connections), and its capture store is
   [`capture.py`](reef_client/capture.py).
 
 The client and skill helpers are re-exported at the package root:

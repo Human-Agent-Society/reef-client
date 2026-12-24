@@ -31,8 +31,8 @@ ALLOWED = {
     "sse": {"sse_frames", "stream_fold"},
     # Serve mode: the relay and the capture store stand alone, and only ``serve`` knows both.
     "record_import": {"headers"},
-    "relay": {"headers", "sse"},
-    "serve": {"capture", "relay"},
+    "relay": {"headers", "sse", "upstream"},
+    "serve": {"capture", "relay", "upstream"},
     # The harness command: each module of the package, lowest first.
     "harness.__init__": {
         "harness.agent",

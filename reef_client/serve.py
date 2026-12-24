@@ -22,6 +22,10 @@ for the hand-rolled version this subsumes):
   sidecar reads the rest of the upstream's answer, captures the call, and
   frees its thread, where it would otherwise wait for as long as the
   client's connection stays open.
+* **One connection to the upstream for many calls** — a call takes the
+  connection that the call before left open, so it costs no TCP or TLS
+  handshake; one that has waited ``--upstream-idle SECONDS`` (30 by default)
+  is closed. With 0, each call opens its own.
 
     python -m reef_client.serve --listen 29100 --upstream http://127.0.0.1:29000
 
@@ -74,6 +78,7 @@ from reef_client.relay import (
     end_to_end_headers,
 )
 from reef_client.relay import _HOP_BY_HOP as _HOP_BY_HOP
+from reef_client.upstream import UpstreamPool
 from reef_client.capture import (
     CaptureStore,
     CapturedTurn,
@@ -165,6 +170,10 @@ class ServeConfig:
     # The seconds in which a client must take some of its answer (``Relay``, ``send_timeout_s``), or it counts as
     # gone; None waits without limit.
     send_timeout_s: float | None = 60.0
+    # The seconds that a connection to the upstream waits for the next call before it is closed
+    # (``reef_client.upstream.UpstreamPool``); None opens a connection for each call. Keep it below the time after
+    # which the upstream closes a connection that waits.
+    upstream_idle_s: float | None = 30.0
 
     def __post_init__(self) -> None:
         if not self.upstream:
@@ -173,6 +182,8 @@ class ServeConfig:
             raise ValueError("heartbeat_s must be positive")
         if self.send_timeout_s is not None and self.send_timeout_s <= 0:
             raise ValueError("send_timeout_s must be positive")
+        if self.upstream_idle_s is not None and self.upstream_idle_s <= 0:
+            raise ValueError("upstream_idle_s must be positive")
         if urlsplit(self.upstream).scheme not in ("http", "https"):
             raise ValueError(f"upstream must be an http or https URL, got {self.upstream!r}")
 
@@ -183,7 +194,8 @@ class ServeState:
 
     ``upstream_root`` is the root of every forwarded route, without a trailing slash: the upstream's own path is
     part of it, so ``http://host/prefix`` gets ``/prefix/v1/...``. ``session_id`` is the session that ``POST
-    /_session`` declared, empty before; ``lock`` guards it. ``registry`` holds the addressable sessions.
+    /_session`` declared, empty before; ``lock`` guards it. ``registry`` holds the addressable sessions. ``pool``
+    holds the connections to the upstream between two calls, and is None when each call opens its own.
     """
 
     config: ServeConfig
@@ -192,6 +204,7 @@ class ServeState:
     registry: SessionRegistry = field(default_factory=SessionRegistry)
     session_id: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
+    pool: UpstreamPool | None = None
 
     def declare(self, session_id: str) -> None:
         with self.lock:
@@ -491,6 +504,7 @@ class ServeHandler(BaseHTTPRequestHandler):
             heartbeat_s=config.heartbeat_s,
             read_streams=captured,
             send_timeout_s=config.send_timeout_s,
+            pool=state.pool,
         ).forward(
             self.command,
             state.upstream_root + forward_path,
@@ -505,7 +519,8 @@ class ServeHandler(BaseHTTPRequestHandler):
 def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequestHandler]:
     """The handler class of a serve-mode server of ``config`` that captures into ``store``."""
     parsed = urlsplit(config.upstream)
-    state = ServeState(config, store, f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}")
+    pool = UpstreamPool(idle_s=config.upstream_idle_s) if config.upstream_idle_s is not None else None
+    state = ServeState(config, store, f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}", pool=pool)
     return type("Handler", (ServeHandler,), {"state": state})
 
 
@@ -524,6 +539,12 @@ class ServeServer(ThreadingHTTPServer):
     refuses the ones that arrive while the accept loop is busy."""
 
     request_queue_size = 128
+
+    def server_close(self) -> None:
+        super().server_close()
+        state = getattr(self.RequestHandlerClass, "state", None)
+        if state is not None and state.pool is not None:
+            state.pool.close()
 
 
 def run(config: ServeConfig, store: CaptureStore | None = None) -> None:
@@ -576,6 +597,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="count a client as gone when it takes no byte of its answer for this long (default 60); 0 waits "
         "without limit",
     )
+    parser.add_argument(
+        "--upstream-idle",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="keep a connection to the upstream this long for the next call (default 30); keep it below the time "
+        "after which the upstream closes a waiting connection; 0 opens a connection for each call",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -589,6 +618,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             timeout_s=args.timeout,
             heartbeat_s=args.heartbeat,
             send_timeout_s=args.send_timeout or None,
+            upstream_idle_s=args.upstream_idle or None,
         )
     except ValueError as exc:
         parser.error(str(exc))
