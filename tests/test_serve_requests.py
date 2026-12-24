@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from reef_client.provider_protocol import stream_events
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler, end_to_end_headers
 
 COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
@@ -31,8 +32,9 @@ class _Upstream(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         _Upstream.seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
         if self.path == "/v1/cut":
-            # A stream that ends inside a chunk: the head, one whole event, then half of a chunk and a close.
-            event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\n'
+            # A stream that ends inside an event and inside a chunk: the head, one whole event and the start of the
+            # next in one chunk, then half of a chunk and a close.
+            event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\ndata: {"id": "c1", "cho'
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -173,6 +175,11 @@ def test_an_upstream_that_stops_in_its_stream_ends_the_clients_stream_with_an_er
         assert status == 200
         assert b'"content": "par"' in answer
         assert b"reef_client_serve" in answer and b"stopped in its stream" in answer
+        # The error is an event of its own, after the event that the upstream left unfinished: a reader that skips
+        # the half event still reads the error.
+        events = list(stream_events([answer]))
+        assert [event.get("id") for event in events[:-1]] == ["c1"]
+        assert events[-1]["error"]["type"] == "reef_client_serve"
     # A reply that stopped is no turn: the harness never reads half an answer as a whole one.
     assert len(store) == 0
     # The server answers the next call.

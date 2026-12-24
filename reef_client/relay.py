@@ -317,6 +317,10 @@ class Relay:
                 chunk = response.read1(16384)
             except UPSTREAM_ERRORS as exc:
                 failure = f"reef-client serve: the upstream stopped in its stream: {exc!r}"
+                if accumulator.decoder.buffer:
+                    # The client has the start of an event: end it, so the error is an event of its own and not
+                    # more text of a line that no reader can parse.
+                    self.write_chunk(b"\n\n")
                 break
             if not chunk:
                 break
