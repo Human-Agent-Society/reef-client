@@ -389,24 +389,37 @@ class ServeHandler(BaseHTTPRequestHandler):
 
         They are the request's own without those of its connection, then the session header when the call is one to
         stamp, then the ``extra_headers`` that the request does not name, then the ``override_headers`` in place of
-        the request's. The upstream is asked for no compression unless an override says otherwise.
+        the request's. A name is the same name in any case, and a name that the request repeats keeps all its
+        values. The upstream is asked for no compression unless an override says otherwise, and gets no ``Expect``,
+        which the sidecar has answered.
         """
         config = self.state.config
-        headers = dict(end_to_end_headers(self.headers.items()))
+        # By name in lower case: a header is the same header in any case. A name that the request repeats keeps each
+        # of its values, joined as RFC 9110 (5.3) joins the lines of one field; a dict of the lines would keep the
+        # last alone.
+        named: dict[str, tuple[str, str]] = {}
+        for name, value in end_to_end_headers(self.headers.items()):
+            if name.lower() in named:
+                first, values = named[name.lower()]
+                value = f"{values}{'; ' if name.lower() == 'cookie' else ', '}{value}"
+                name = first
+            named[name.lower()] = (name, value)
         stamped = ""
         if session_id and config.session_header and config.stamp_when(body_json, self.command):
-            headers.setdefault(config.session_header, session_id)
+            named.setdefault(config.session_header.lower(), (config.session_header, session_id))
             stamped = session_id
         for name, value in config.extra_headers.items():
-            headers.setdefault(name, value)
+            named.setdefault(name.lower(), (name, value))
         # The relay reads the answer to capture it and to write it again as a stream, so the upstream must not
         # compress it, unless the operator's ``override_headers`` say otherwise. The client's own Accept-Encoding asks
         # for what http.client would pass on unread.
         overridden = {name.lower() for name in config.override_headers}
+        # ``Expect: 100-continue`` is answered here: ``http.server`` told the client to send its body, and the body
+        # goes upstream with the request. Passed on, it lets an upstream refuse (417) a body that is already sent.
         headers = {
             name: value
-            for name, value in headers.items()
-            if name.lower() not in overridden and name.lower() != "accept-encoding"
+            for lower, (name, value) in named.items()
+            if lower not in overridden and lower not in ("accept-encoding", "expect")
         }
         if "accept-encoding" not in overridden:
             headers["Accept-Encoding"] = "identity"
