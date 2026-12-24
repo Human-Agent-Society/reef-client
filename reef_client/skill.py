@@ -21,7 +21,8 @@ class SkillNotServedError(RuntimeError):
 
 
 def fetch_skill(url: str, scenario: str, token: str | None = None, *, timeout_s: float = 30.0) -> tuple[str, str]:
-    """Return (skill text, version) from the scenario's harness manifest.
+    """Return (skill text, version) from the scenario's harness manifest. The version is the ID of the artifact
+    that serves the skill, or empty when the manifest names none.
 
     ``url`` is the address of the harness routes: the harness service in a split deployment, else Reef. A refusal
     raises ``ReefClientError``, as every other call of this package does.
@@ -31,7 +32,8 @@ def fetch_skill(url: str, scenario: str, token: str | None = None, *, timeout_s:
     text = manifest.get("files", {}).get(SKILL_PATH)
     if text is None:
         raise SkillNotServedError(f"scenario {scenario!r} serves no {SKILL_PATH}")
-    return text, manifest.get("artifact_version", "")
+    # Reef names the artifact ``artifact_id``; a Reef before artifact IDs named it ``artifact_version``.
+    return text, str(manifest.get("artifact_id") or manifest.get("artifact_version") or "")
 
 
 def sync_skill(
