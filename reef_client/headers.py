@@ -1,7 +1,7 @@
 """The names of Reef's own HTTP headers, each written once.
 
-A request names its scenario, and optionally a recipe and an artifact version; an inference answer names its record,
-the receipt that a report references.
+A request names its scenario and what sends it; an inference answer names its record, the receipt that a report
+references. The two headers of a recipe and of an artifact version are from an older Reef.
 """
 
 from __future__ import annotations
