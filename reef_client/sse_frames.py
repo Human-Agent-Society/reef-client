@@ -18,6 +18,8 @@ SSE_DONE = "[DONE]"
 #: the reader goes, which is a ``RecursionError`` and no ``ValueError``. A reader of what another process sent
 #: catches both, so that such text costs its own content and nothing else.
 NOT_JSON = (ValueError, RecursionError)
+#: The scanner of ``json.loads``: the value at the start of a text, and where it ends.
+SCAN = json.JSONDecoder().raw_decode
 
 
 class SSEFrameDecoder:
@@ -55,14 +57,37 @@ class SSEFrameDecoder:
         """
         frames: list[bytes] = []
         position = 0
+        if chunk.__class__ is not bytes:
+            # A ``bytearray`` or a ``memoryview``: the frames are ``bytes`` whatever the chunk is.
+            chunk = bytes(chunk)
+        if self.buffer:
+            position = self.feed_steps(chunk, frames, to_frame_end=True)
+        if position < len(chunk) and not self.buffer and chunk.find(b"\r", position) < 0:
+            # Nearly every chunk of a model stream from here on: it stands at the start of an event, and its lines
+            # end with LF alone. Then a frame ends at each empty line, and one search finds it, where the steps
+            # take two for each event. What follows the last empty line is an event that has not ended.
+            while (end := chunk.find(b"\n\n", position)) >= 0:
+                frames.append(chunk[position : end + 2])
+                position = end + 2
+        if position < len(chunk):
+            self.feed_steps(chunk[position:] if position else chunk, frames)
+        return tuple(frames)
+
+    def feed_steps(self, chunk: bytes, frames: list[bytes], *, to_frame_end: bool = False) -> int:
+        """Append ``chunk`` step by step through its CR and LF bytes, adding to ``frames`` each frame that it ends;
+        the number of bytes taken. With ``to_frame_end``, it stops after the byte that leaves the decoder empty,
+        which is the end of the event that ``buffer`` held; else it takes the whole chunk."""
+        position = 0
         for line_end in self.LINE_END.finditer(chunk):
             if line_end.start() > position:
                 self.feed_run(chunk[position : line_end.start()], frames)
             self.feed_line_end(chunk[line_end.start()], frames)
             position = line_end.end()
+            if to_frame_end and not self.buffer:
+                return position
         if position < len(chunk):
             self.feed_run(chunk[position:], frames)
-        return tuple(frames)
+        return len(chunk)
 
     def feed_run(self, run: bytes, frames: list[bytes]) -> None:
         """Append ``run``, one or more bytes that are neither CR nor LF, adding to ``frames`` a frame that it ends.
@@ -202,9 +227,17 @@ def frame_values(frame: bytes) -> Iterator[dict[str, Any] | str]:
             yield SSE_DONE
             continue
         try:
-            value = json.loads(payload)
+            # The scanner alone reads a payload that is one JSON value from its first character to its last, as
+            # nearly every event is. ``json.loads`` does two more searches around it, for the blanks before and
+            # after: it reads the payloads that have them, and says what is wrong with the others.
+            value, end = SCAN(payload)
+            if end != len(payload):
+                value = json.loads(payload)
         except NOT_JSON:
-            continue
+            try:
+                value = json.loads(payload)
+            except NOT_JSON:
+                continue
         if isinstance(value, dict):
             yield value
 
