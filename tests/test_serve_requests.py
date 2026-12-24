@@ -221,3 +221,27 @@ def test_an_override_of_accept_encoding_is_the_only_one_the_upstream_gets() -> N
         upstream.shutdown()
     sent = _Upstream.seen[-1][2]
     assert (sent["accept-encoding"], sent["authorization"]) == ("br", "Bearer owner")
+
+
+def test_only_a_loopback_address_keeps_the_captures_on_this_machine() -> None:
+    from reef_client.serve import is_loopback
+
+    assert all(is_loopback(host) for host in ("127.0.0.1", "127.8.0.1", "::1", "localhost"))
+    assert not any(is_loopback(host) for host in ("0.0.0.0", "::", "10.0.0.5", "reef.example.com", ""))
+
+
+def test_a_stream_head_asks_a_proxy_in_between_not_to_hold_the_events(proxy) -> None:
+    port, _ = proxy
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("POST", "/v1/chat/completions", body=b'{"messages": [], "stream": true}')
+        response = connection.getresponse()
+        head = (
+            response.getheader("Content-Type"),
+            response.getheader("Cache-Control"),
+            response.getheader("X-Accel-Buffering"),
+        )
+        assert head == ("text/event-stream", "no-cache", "no")
+        assert response.read().rstrip().endswith(b"data: [DONE]")
+    finally:
+        connection.close()

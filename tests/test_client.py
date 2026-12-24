@@ -151,3 +151,82 @@ def test_the_arguments_of_a_post_own_their_headers_whatever_the_case_of_an_extra
     assert merged_headers(own, extra) == {**own, "X-Trace": "1"}
     assert with_query("/p", a=1, b=None, c="x y") == "/p?a=1&c=x+y"
     assert with_query("/p", a=None) == "/p"
+
+
+class _Redirecting(BaseHTTPRequestHandler):
+    """A Reef that redirects: ``/reef/scenarios`` to its own ``/moved``, anything else to another host."""
+
+    other = ""
+    seen: ClassVar[list[tuple[str, str, str | None]]] = []
+
+    def log_message(self, *_args):
+        pass
+
+    def answer(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        type(self).seen.append((self.command, self.path, self.headers.get("Authorization")))
+        if self.path == "/moved":
+            body = b'{"scenarios": [{"scenario": "a"}]}'
+            self.send_response(200)
+        else:
+            body = b""
+            self.send_response(302)
+            self.send_header("Location", "/moved" if self.path == "/reef/scenarios" else f"{self.other}/taken")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = answer
+
+
+@pytest.fixture
+def redirecting():
+    _Redirecting.seen.clear()
+    other = ThreadingHTTPServer(("127.0.0.1", 0), _Redirecting)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Redirecting)
+    # ``localhost`` is another origin than ``127.0.0.1``, with the same listener behind it.
+    _Redirecting.other = f"http://localhost:{other.server_port}"
+    for each in (other, server):
+        threading.Thread(target=each.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    yield ReefClient(f"http://127.0.0.1:{server.server_port}", token="secret")
+    for each in (other, server):
+        each.shutdown()
+        each.server_close()
+
+
+def test_a_read_follows_a_redirect_of_the_same_origin(redirecting):
+    assert redirecting.scenarios() == [{"scenario": "a"}]
+    assert _Redirecting.seen == [("GET", "/reef/scenarios", "Bearer secret"), ("GET", "/moved", "Bearer secret")]
+
+
+def test_the_token_never_follows_a_redirect_to_another_host(redirecting):
+    with pytest.raises(ReefClientError) as refused:
+        redirecting.get("/elsewhere")
+    assert refused.value.status == 302 and "/taken" in refused.value.message
+    # The other host got no request at all, so no token.
+    assert _Redirecting.seen == [("GET", "/elsewhere", "Bearer secret")]
+
+
+def test_a_redirected_post_is_an_error_and_not_the_answer_of_a_read(redirecting):
+    # urllib would send the report again as a GET without its body, and return what that read answers.
+    with pytest.raises(ReefClientError) as refused:
+        redirecting.create_scenario("a")
+    assert refused.value.status == 302 and "does not follow for a POST" in refused.value.message
+    assert _Redirecting.seen == [("POST", "/reef/scenarios", "Bearer secret")]
+
+
+def test_an_address_that_is_not_http_is_refused_before_any_call(tmp_path):
+    (tmp_path / "healthz").write_text("{}")
+    with pytest.raises(ValueError, match="http:// or https://"):
+        ReefClient(f"file://{tmp_path}").get("/healthz")
+
+
+def test_the_origin_of_an_address_is_its_scheme_host_and_port():
+    from reef_client._http import origin
+
+    assert origin("http://Reef.example/a") == origin("http://reef.example:80/b?c") == ("http", "reef.example", 80)
+    assert origin("https://reef.example") == ("https", "reef.example", 443)
+    assert origin("https://reef.example") != origin("http://reef.example")
+    assert origin("http://reef.example:8900") != origin("http://reef.example")
+    with pytest.raises(ValueError):
+        origin("http://reef.example:port/")
