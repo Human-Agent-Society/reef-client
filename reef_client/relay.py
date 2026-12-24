@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import json
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -43,6 +44,9 @@ RECEIPT_HEADER = "x-reef-agent-record-id"
 #: The head of a Server-Sent Events response that the relay writes itself. ``X-Accel-Buffering`` asks an nginx
 #: between the relay and the agent to pass each event on as it arrives; other proxies ignore it.
 SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"))
+#: The comment that a relay with ``heartbeat_s`` writes into a stream that has been silent: a reader of Server-Sent
+#: Events ignores a line that starts with a colon, and a proxy in between sees bytes.
+HEARTBEAT = b": ping\n\n"
 #: The chunk that ends a chunked body.
 LAST_CHUNK = b"0\r\n\r\n"
 #: What a failed connection to the upstream raises, on the request or while its answer is read.
@@ -97,14 +101,36 @@ class Relay:
 
     The relay reads the answer as the upstream sends it, so ask the upstream for no compression
     (``Accept-Encoding: identity``): a compressed answer reaches the client whole, but the exchange cannot read it.
+
+    With ``heartbeat_s``, a stream that has sent the client nothing for that many seconds gets the comment
+    ``HEARTBEAT``, again and again until the upstream writes: a proxy between the agent and the relay that closes an
+    idle connection then keeps a stream open while an engine pauses. The comment goes out between two events only,
+    never inside one, and never after the end of the body. Without ``heartbeat_s`` the relay writes none.
     """
 
-    def __init__(self, client: BaseHTTPRequestHandler, *, timeout_s: float = 7200.0, early_sse_head: bool = True):
+    def __init__(
+        self,
+        client: BaseHTTPRequestHandler,
+        *,
+        timeout_s: float = 7200.0,
+        early_sse_head: bool = True,
+        heartbeat_s: float | None = None,
+    ):
+        if heartbeat_s is not None and heartbeat_s <= 0:
+            raise ValueError("heartbeat_s must be positive")
         self.client = client
         self.timeout_s = timeout_s
         self.early_sse_head = early_sse_head
+        self.heartbeat_s = heartbeat_s
         self.client_gone = False
         self.sse_head_sent = False
+        # The heartbeat writes from a thread of its own. ``writing`` makes each write to the client whole, and
+        # guards the three values below: when the client last got bytes, whether its stream stands between two
+        # events, and whether the body is over.
+        self.writing = threading.RLock()
+        self.last_write = time.monotonic()
+        self.between_events = False
+        self.body_ended = threading.Event()
 
     def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
         """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one.
@@ -150,19 +176,59 @@ class Relay:
         for something nobody can act on, so the disconnect is recorded and
         the relay is allowed to finish.
         """
-        if self.client_gone:
-            return False
-        try:
-            self.client.wfile.write(data)
+        with self.writing:
+            if self.client_gone:
+                return False
+            try:
+                self.client.wfile.write(data)
+            except ConnectionError:
+                self.client_gone = True
+                return False
+            self.last_write = time.monotonic()
             return True
-        except ConnectionError:
-            self.client_gone = True
-            return False
 
-    def write_chunk(self, data: bytes) -> None:
-        if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
-            with contextlib.suppress(ConnectionError):
-                self.client.wfile.flush()
+    def write_chunk(self, data: bytes, *, between_events: bool | None = None) -> None:
+        """Write ``data`` as one chunk of a chunked body. ``between_events`` says whether the stream stands between
+        two events after it, when the caller knows: the heartbeat writes only there."""
+        with self.writing:
+            if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
+                with contextlib.suppress(ConnectionError):
+                    self.client.wfile.flush()
+            if between_events is not None:
+                self.between_events = between_events
+
+    def end_body(self) -> None:
+        """Write the chunk that ends the body; no heartbeat follows it, so the connection is clean for the next
+        request."""
+        with self.writing:
+            self.body_ended.set()
+            self.write(LAST_CHUNK)
+
+    def start_heartbeat(self) -> None:
+        """Start the heartbeat of a stream whose head the client has, when the relay has a ``heartbeat_s``."""
+        with self.writing:
+            self.between_events = True
+            self.last_write = time.monotonic()
+        if self.heartbeat_s is not None:
+            threading.Thread(target=self.beat, name="reef-client-heartbeat", daemon=True).start()
+
+    def beat(self) -> None:
+        """Write ``HEARTBEAT`` whenever the stream has been silent for ``heartbeat_s`` and stands between two
+        events, until the body ends or the client is gone."""
+        interval = self.heartbeat_s or 0.0
+        while True:
+            with self.writing:
+                silent_s = time.monotonic() - self.last_write
+            # Sleep until the stream will have been silent for the interval. When it already has, and the last
+            # look wrote nothing (the upstream stopped inside an event), look again a whole interval later: the
+            # thread never spins while it has nothing to write.
+            if self.body_ended.wait(interval - silent_s if silent_s < interval else interval):
+                return
+            with self.writing:
+                if self.body_ended.is_set() or self.client_gone:
+                    return
+                if self.between_events and time.monotonic() - self.last_write >= interval:
+                    self.write_chunk(HEARTBEAT)
 
     def begin_sse(self) -> None:
         """Commit the SSE response head before reef has answered.
@@ -180,6 +246,7 @@ class Relay:
         with contextlib.suppress(ConnectionError):
             self.client.wfile.flush()
         self.sse_head_sent = True
+        self.start_heartbeat()
 
     def stream_error(self, message: str, status: int = 502) -> None:
         """After the head is committed, an error is an event, not a status.
@@ -189,13 +256,13 @@ class Relay:
         """
         event = {"error": {"message": message, "type": "reef_client_serve", "code": status}}
         self.write_chunk(f"data: {json.dumps(event)}\n\n".encode())
-        self.write(LAST_CHUNK)
+        self.end_body()
 
     def write_synthesized(self, completion: dict[str, Any], include_usage: bool, receipt: str | None) -> None:
         """Write the buffered ``completion`` as the events of a stream, and end the body."""
         for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
             self.write_chunk(event.encode())
-        self.write(LAST_CHUNK)
+        self.end_body()
 
     def forward(
         self,
@@ -245,6 +312,7 @@ class Relay:
                 self.stream_error(message)
             else:
                 self.reply_error(502, message)
+            self.body_ended.set()
             if conn is not None:
                 conn.close()
             return Exchange(502, None, None, time.monotonic() - started, error=message)
@@ -252,6 +320,8 @@ class Relay:
         try:
             return self.relay(response, client_stream, include_usage, started, on_exchange)
         finally:
+            # Whatever ended the relay, an error of ``on_exchange`` too, the heartbeat ends with it.
+            self.body_ended.set()
             conn.close()
 
     def relay(
@@ -279,7 +349,7 @@ class Relay:
             exchange = Exchange(response.status, accumulator.completion, receipt, duration_s, response_headers)
             if on_exchange is not None:
                 on_exchange(exchange)
-            self.write(LAST_CHUNK)
+            self.end_body()
             return exchange
 
         try:
@@ -322,6 +392,7 @@ class Relay:
         upstream stopped before the end of its stream, or None for a whole stream."""
         if not self.sse_head_sent:
             self.send_head(response.status, end_to_end_headers(response.getheaders()))
+            self.start_heartbeat()
 
         accumulator = SSEAccumulator()
         failure = None
@@ -334,17 +405,19 @@ class Relay:
                 if accumulator.decoder.buffer:
                     # The client has the start of an event: end it, so the error is an event of its own and not
                     # more text of a line that no reader can parse.
-                    self.write_chunk(b"\n\n")
+                    self.write_chunk(b"\n\n", between_events=True)
                 break
             if not chunk:
                 break
             accumulator.feed(chunk)
-            self.write_chunk(chunk)
+            # The decoder holds the bytes of an event that has not ended: a heartbeat there would be text of it.
+            self.write_chunk(chunk, between_events=not accumulator.decoder.buffer)
         accumulator.finish()
         return accumulator, failure
 
 
 __all__ = [
+    "HEARTBEAT",
     "HOP_BY_HOP",
     "LAST_CHUNK",
     "RECEIPT_HEADER",

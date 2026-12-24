@@ -14,6 +14,10 @@ for the hand-rolled version this subsumes):
   ``force_non_stream`` the upstream call is buffered and the completion is
   re-synthesized as a stream for clients that asked for one.
 
+* **A heartbeat, when asked for** — with ``--heartbeat SECONDS`` a stream that
+  has been silent that long gets an SSE comment between its events, so a proxy
+  that closes an idle connection keeps it open while the engine pauses.
+
     python -m reef_client.serve --listen 29100 --upstream http://127.0.0.1:29000
 
 Control endpoints (never forwarded):
@@ -142,10 +146,16 @@ class ServeConfig:
     capture_paths: tuple[str, ...] = ("/v1/chat/completions",)
     capture_limit: int = 10000
     timeout_s: float = 7200.0
+    # Seconds of silence after which a stream gets a comment (``reef_client.relay.HEARTBEAT``), so a proxy between
+    # the agent and the sidecar that closes an idle connection keeps a stream open while the engine pauses. None
+    # sends none.
+    heartbeat_s: float | None = None
 
     def __post_init__(self) -> None:
         if not self.upstream:
             raise ValueError("upstream must be non-empty")
+        if self.heartbeat_s is not None and self.heartbeat_s <= 0:
+            raise ValueError("heartbeat_s must be positive")
         if urlsplit(self.upstream).scheme not in ("http", "https"):
             raise ValueError(f"upstream must be an http or https URL, got {self.upstream!r}")
 
@@ -192,6 +202,8 @@ class ServeHandler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     state: ServeState
+    #: Whether the request at hand had its body read.
+    body_read = False
 
     def log_message(self, format: str, *args: Any) -> None:  # quiet
         pass
@@ -216,11 +228,16 @@ class ServeHandler(BaseHTTPRequestHandler):
     def handle_request(self) -> None:
         """Answer a control endpoint, else forward the request; a ``RequestRefusedError`` is the answer of either."""
         split = urlsplit(self.path)
+        self.body_read = False
         try:
             if split.path in CONTROL_PATHS or split.path.startswith("/_sessions/"):
                 self.control(split.path)
             else:
                 self.forward(split.path, split.query)
+            if not self.body_read and self.has_body():
+                # A control endpoint that takes no body got one. Its bytes are still on the connection, where
+                # the next request would start with them.
+                self.close_connection = True
         except RequestRefusedError as refusal:
             # The body may be unread, so the connection cannot take another request: the answer says so.
             body = json.dumps({"error": {"message": refusal.message}}).encode()
@@ -230,8 +247,13 @@ class ServeHandler(BaseHTTPRequestHandler):
             )
             relay.write(body)
 
+    def has_body(self) -> bool:
+        """Whether the request says that it has a body."""
+        return self.headers.get("Content-Length", "0").strip() != "0" or "Transfer-Encoding" in self.headers
+
     def read_body(self) -> bytes | None:
         """The request body, or None without one; ``RequestRefusedError`` for a length that the sidecar cannot read."""
+        self.body_read = True
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
             raise RequestRefusedError(411, "reef-client serve reads a body by its Content-Length, not chunked")
         declared = self.headers.get("Content-Length", "0")
@@ -352,7 +374,7 @@ class ServeHandler(BaseHTTPRequestHandler):
                     )
                 )
 
-        Relay(self, timeout_s=config.timeout_s).forward(
+        Relay(self, timeout_s=config.timeout_s, heartbeat_s=config.heartbeat_s).forward(
             self.command,
             state.upstream_root + forward_path,
             forward_body,
@@ -422,6 +444,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--force-non-stream", action="store_true", help="buffer upstream; synthesize SSE for clients")
     parser.add_argument("--no-capture", action="store_true", help="disable trajectory capture")
     parser.add_argument("--timeout", type=float, default=7200.0)
+    parser.add_argument(
+        "--heartbeat",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="write a comment into a stream that has been silent this long, so a proxy does not close it as idle",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -433,6 +462,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             force_non_stream=args.force_non_stream,
             capture_paths=() if args.no_capture else ("/v1/chat/completions",),
             timeout_s=args.timeout,
+            heartbeat_s=args.heartbeat,
         )
     except ValueError as exc:
         parser.error(str(exc))
