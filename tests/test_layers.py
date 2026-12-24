@@ -17,9 +17,10 @@ PACKAGE = Path(reef_client.__file__).parent
 
 #: The modules of ``reef_client`` that each module may import; a module that is not listed may import none.
 ALLOWED = {
-    "__init__": {"client", "skill"},
+    "__init__": {"_version", "client", "skill"},
     "__main__": {"harness", "record_import", "serve"},
-    "_http": {"_redirects", "errors"},
+    "_http": {"_redirects", "errors", "headers"},
+    "headers": {"_version"},
     "report_schema": {"errors"},
     # ``_http`` loads ``_redirects``, and ``urllib.request`` with it, at the first call that is sent.
     "client": {"_http", "errors", "headers", "report_schema"},

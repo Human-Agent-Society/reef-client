@@ -27,6 +27,7 @@ submodules directly (``from reef_client.serve import ServeConfig``)
 so ``python -m reef_client.serve`` stays the single import of that module.
 """
 
+from reef_client._version import __version__
 from reef_client.client import ReefClient, ReefClientError, ReportCheckError
 from reef_client.skill import SkillNotServedError, fetch_skill, sync_skill
 
@@ -35,6 +36,7 @@ __all__ = [
     "ReefClientError",
     "ReportCheckError",
     "SkillNotServedError",
+    "__version__",
     "fetch_skill",
     "sync_skill",
 ]
