@@ -100,16 +100,6 @@ def test_a_content_length_that_is_no_number_is_a_400(proxy) -> None:
         assert raw.recv(65536).startswith(b"HTTP/1.1 400 ")
 
 
-def test_a_chunked_request_is_refused_and_not_forwarded_without_its_body(proxy) -> None:
-    port, _ = proxy
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        raw.sendall(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
-        )
-        assert raw.recv(65536).startswith(b"HTTP/1.1 411 ")
-    assert _Upstream.seen == []
-
-
 def test_a_json_body_that_is_no_object_is_forwarded_as_it_is(proxy) -> None:
     port, store = proxy
     status, answer = call(port, "POST", "/v1/chat/completions", b"[1, 2]", {"Content-Type": "application/json"})
@@ -370,3 +360,88 @@ def test_a_system_that_refuses_the_probes_still_relays() -> None:
             raise OSError("not supported")
 
     relay.keep_alive(Refusing())  # type: ignore[arg-type]
+
+
+REQUEST = b'{"model": "m", "messages": []}'
+
+
+def raw_exchange(port: int, request: bytes) -> bytes:
+    """What the sidecar writes for ``request``, sent whole by a client that then sends no more."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.sendall(request)
+        raw.shutdown(socket.SHUT_WR)
+        answer = b""
+        while more := raw.recv(65536):
+            answer += more
+    return answer
+
+
+def chunked_request(body: bytes, extra: bytes = b"") -> bytes:
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" + extra + b"\r\n"
+    return head + body
+
+
+def test_a_chunked_request_body_reaches_the_upstream_with_its_length(proxy) -> None:
+    """A client that does not know the length of its body sends it in chunks, which every HTTP/1.1 server reads."""
+    port, store = proxy
+    body = (
+        b"5;note=ignored\r\n"
+        + REQUEST[:5]
+        + b"\r\n%x\r\n" % len(REQUEST[5:])
+        + REQUEST[5:]
+        + b"\r\n0\r\nX-Trailer: 1\r\n\r\n"
+    )
+    answer = raw_exchange(port, chunked_request(body) + b"GET /_sessions HTTP/1.1\r\nHost: x\r\n\r\n")
+    # The next request on the connection is read after the trailers.
+    assert answer.count(b"HTTP/1.1 200 ") == 2
+    method, path, headers, sent = _Upstream.seen[-1]
+    assert (method, path, sent) == ("POST", "/v1/chat/completions", REQUEST)
+    assert headers["content-length"] == str(len(REQUEST)) and "transfer-encoding" not in headers
+    assert store.snapshot()[0]["request"] == json.loads(REQUEST)
+
+
+def test_a_request_with_both_lengths_is_read_by_its_chunks_and_ends_the_connection(proxy) -> None:
+    port, _ = proxy
+    body = b"%X\r\n%b\r\n0\r\n\r\n" % (len(REQUEST), REQUEST)
+    request = chunked_request(body, b"Content-Length: 3\r\n") + b"GET /_sessions HTTP/1.1\r\nHost: x\r\n\r\n"
+    answer = raw_exchange(port, request)
+    assert answer.count(b"HTTP/1.1 ") == 1 and answer.startswith(b"HTTP/1.1 200 ")
+    assert _Upstream.seen[-1][3] == REQUEST
+
+
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        (b"zz\r\nabc\r\n0\r\n\r\n", 400),
+        (b"-3\r\nabc\r\n0\r\n\r\n", 400),
+        (b"\r\nabc\r\n0\r\n\r\n", 400),
+        (b"FF\r\nabc\r\n0\r\n\r\n", 400),
+        (b"3\r\nabcdef\r\n0\r\n\r\n", 400),
+        (b"FFFFFFFFFFFFFFFFFFFF\r\nabc", 400),
+        (b"3\r\nabc\r\n", 400),
+        (b"3\r\nabc\r\n0\r\nX-Trailer: never ends", 400),
+    ],
+)
+def test_a_body_that_is_not_chunks_is_a_400_and_nothing_is_forwarded(proxy, body: bytes, status: int) -> None:
+    port, _ = proxy
+    answer = raw_exchange(port, chunked_request(body))
+    assert answer.startswith(b"HTTP/1.1 %d " % status) and b"Connection: close" in answer
+    assert _Upstream.seen == []
+
+
+def test_a_transfer_coding_other_than_chunked_is_a_501(proxy) -> None:
+    port, _ = proxy
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+    assert raw_exchange(port, head).startswith(b"HTTP/1.1 501 ")
+    assert _Upstream.seen == []
+
+
+@pytest.mark.parametrize("declared", [b"100", b"99999999999999999999"])
+def test_a_body_shorter_than_its_length_is_a_400_and_not_forwarded_cut(proxy, declared: bytes) -> None:
+    """A client that left in the middle of its body, or a length that no body has: the upstream gets no part of it,
+    and the length costs no memory."""
+    port, _ = proxy
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: " + declared + b"\r\n\r\n"
+    answer = raw_exchange(port, head + REQUEST)
+    assert answer.startswith(b"HTTP/1.1 400 ") and b"ended before the length" in answer
+    assert _Upstream.seen == []

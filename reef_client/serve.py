@@ -83,6 +83,13 @@ SESSION_PREFIX = "/s/"
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._~-]+")
 
 #: The paths of the control endpoints, with those below ``/_sessions/``: serve mode answers them and forwards the rest.
+#: The size of a chunk of a request body: 1 to 20 hex digits, the bound that h11 sets.
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,20}")
+#: The longest line of a chunked body, a size or a trailer, and the most trailers: the bounds of ``http.server`` for
+#: a request's own lines and headers.
+_MAX_LINE = 65536
+_MAX_TRAILERS = 100
+
 CONTROL_PATHS = frozenset({"/_session", "/_sessions", "/_captures"})
 
 
@@ -275,14 +282,62 @@ class ServeHandler(BaseHTTPRequestHandler):
         return self.headers.get("Content-Length", "0").strip() != "0" or "Transfer-Encoding" in self.headers
 
     def read_body(self) -> bytes | None:
-        """The request body, or None without one; ``RequestRefusedError`` for a length that the sidecar cannot read."""
+        """The request body, or None without one; ``RequestRefusedError`` for one that the sidecar cannot read.
+
+        A body comes by its ``Content-Length``, or in chunks (``Transfer-Encoding: chunked``), which wins when a
+        request names both. The upstream gets either with its length.
+        """
         self.body_read = True
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-            raise RequestRefusedError(411, "reef-client serve reads a body by its Content-Length, not chunked")
+        coding = self.headers.get("Transfer-Encoding")
+        if coding is not None:
+            if coding.strip().lower() != "chunked" or len(self.headers.get_all("Transfer-Encoding", ())) > 1:
+                raise RequestRefusedError(501, f"reef-client serve reads a chunked body, not {coding!r}")
+            if "Content-Length" in self.headers:
+                # Two readers could disagree on where such a request ends: no other request follows it here.
+                self.close_connection = True
+            return self.read_chunked() or None
         declared = self.headers.get("Content-Length", "0")
         if not declared.isdecimal():
             raise RequestRefusedError(400, f"Content-Length must be a number, not {declared!r}")
-        return self.rfile.read(int(declared)) if int(declared) else None
+        return self.read_exactly(int(declared)) if int(declared) else None
+
+    def read_exactly(self, length: int) -> bytes:
+        """The next ``length`` bytes of the request; ``RequestRefusedError`` for a client that sends fewer.
+
+        They are read a megabyte at a time, so a length that no body has costs no memory, and a body that its client
+        cut short is refused here and not forwarded as if it were whole.
+        """
+        pieces: list[bytes] = []
+        while length:
+            piece = self.rfile.read(min(length, 1024 * 1024))
+            if not piece:
+                raise RequestRefusedError(400, "the request body ended before the length that it named")
+            pieces.append(piece)
+            length -= len(piece)
+        return b"".join(pieces)
+
+    def read_chunked(self) -> bytes:
+        """The bytes of a chunked request body, read to the end of its trailers, which are dropped;
+        ``RequestRefusedError`` for a body that is not chunks, or that ends early. The rules are those of h11."""
+        chunks: list[bytes] = []
+        while True:
+            # A chunk starts with its size in hex, then an extension that no reader needs, then CRLF.
+            size = self.rfile.readline(_MAX_LINE + 1).split(b";", 1)[0].strip(b" \t\r\n")
+            if not _CHUNK_SIZE_RE.fullmatch(size):
+                raise RequestRefusedError(400, "the chunked body has a chunk without a size")
+            length = int(size, 16)
+            if not length:
+                break
+            chunks.append(self.read_exactly(length))
+            if self.rfile.read(2) != b"\r\n":
+                raise RequestRefusedError(400, "the chunked body has a chunk that is longer than it says")
+        for _ in range(_MAX_TRAILERS + 1):
+            line = self.rfile.readline(_MAX_LINE + 1)
+            if line in (b"\r\n", b"\n"):
+                return b"".join(chunks)
+            if not line or len(line) > _MAX_LINE:
+                break
+        raise RequestRefusedError(400, "the chunked body does not end as a chunked body does")
 
     def read_object(self) -> dict[str, Any]:
         """The JSON object of the body of a control request, empty without a body; ``RequestRefusedError`` for another
