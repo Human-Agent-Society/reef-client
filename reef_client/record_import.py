@@ -258,7 +258,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "file", type=Path, help="JSONL file containing one record envelope per line"
     )
-    parser.add_argument("--url", required=True, help="Reef service base URL")
+    parser.add_argument("--url", help="Reef service base URL; else REEF_URL")
     parser.add_argument("--scenario", required=True)
     parser.add_argument(
         "--progress",
@@ -269,10 +269,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--max-batch-bytes", type=int, default=512 * 1024)
     parser.add_argument("--retries", type=int, default=3)
     args = parser.parse_args(argv)
+    url = args.url or os.environ.get("REEF_URL")
+    if not url:
+        parser.error("give the Reef service base URL with --url, or set REEF_URL")
     try:
         count = import_records_file(
             args.file,
-            url=args.url,
+            url=url,
             scenario=args.scenario,
             progress_path=args.progress,
             token=os.environ.get("REEF_TOKEN"),

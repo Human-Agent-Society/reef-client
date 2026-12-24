@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -269,42 +270,166 @@ def response_events(body: str) -> list[dict[str, Any]]:
     return list(stream_events([body.encode()]))
 
 
-def merge_reasoning_details(details: list[Any], fragments: Sequence[Any]) -> None:
-    """Join provider detail fragments by index (or id), leaving opaque blocks opaque."""
-    for fragment in fragments:
-        if not isinstance(fragment, Mapping):
-            details.append(fragment)
-            continue
-        key = "index" if fragment.get("index") is not None else "id" if fragment.get("id") is not None else None
-        target = next(
-            (
-                item
-                for item in details
-                if isinstance(item, dict) and key is not None and item.get(key) == fragment[key]
-            ),
-            None,
-        )
-        if target is None:
-            details.append(dict(fragment))
-            continue
-        for name, value in fragment.items():
-            if value is None and target.get(name) is not None:
-                continue
-            if name in ("text", "summary", "signature", "data") and isinstance(value, str):
-                previous = target.get(name)
-                target[name] = (previous if isinstance(previous, str) else "") + value
-            else:
-                target[name] = value
+class StreamedField(ABC):
+    """The value so far of one field that a stream sends in parts.
+
+    Values: :meth:`add` takes the values of the field in order, and :attr:`value` is what they make together, by the
+    rule of the subclass. A later :meth:`add` does not change a value that was read before.
+    Purpose: :class:`StreamFold` keeps one for each field that adds up. :meth:`add` copies only what is new, so a
+    reply of many chunks costs time in proportion to its length.
+    """
+
+    @abstractmethod
+    def add(self, value: Any) -> None:
+        """Add the next value of the field. The caller's ``value`` does not change."""
+
+    @property
+    @abstractmethod
+    def value(self) -> Any:
+        """What the values make together."""
+
+
+class FieldSum(StreamedField):
+    """A field without a rule of its own: text and lists add up, and any other value replaces the one before.
+
+    Values: text adds up with text, and a list with a list. Any other pair keeps the later value only.
+    :attr:`value` is None before the first one.
+    Purpose: a fold keeps a field that it has no rule for as the stream sent it.
+    """
+
+    def __init__(self) -> None:
+        #: ``str`` or ``list`` when ``parts`` holds text fragments or list items; None when it holds one other value.
+        self.kind: type | None = None
+        self.parts: list[Any] = [None]
+
+    def add(self, value: Any) -> None:
+        if isinstance(value, str):
+            if self.kind is not str:
+                self.kind, self.parts = str, []
+            self.parts.append(value)
+        elif isinstance(value, list):
+            if self.kind is not list:
+                self.kind, self.parts = list, []
+            self.parts.extend(value)
+        else:
+            self.kind, self.parts = None, [value]
+
+    @property
+    def value(self) -> Any:
+        if self.kind is str:
+            return "".join(self.parts)
+        if self.kind is list:
+            return list(self.parts)
+        return self.parts[0]
+
+
+class LogprobsSum(StreamedField):
+    """The ``logprobs`` of a streamed choice.
+
+    Values: while each value is an object with a ``content`` list, the lists add up and each other key keeps its last
+    value. A value without such a list, or the first one with it, replaces what was there, by the rule of
+    :class:`FieldSum`.
+    Purpose: a choice of a :class:`StreamFold` keeps its ``logprobs`` in one.
+    """
+
+    def __init__(self) -> None:
+        #: The last value of each key, and the sum of the ``content`` lists, or None while the value is ``other``.
+        self.fields: dict[str, Any] = {}
+        self.content: FieldSum | None = None
+        #: The sum of the values without a ``content`` list since the last one with it.
+        self.other = FieldSum()
+
+    def add(self, value: Any) -> None:
+        if isinstance(value, dict) and isinstance(value.get("content"), list):
+            if self.content is None:
+                self.fields, self.content, self.other = {}, FieldSum(), FieldSum()
+            self.fields.update(value)
+            self.content.add(value["content"])
+        else:
+            self.content = None
+            self.other.add(value)
+
+    @property
+    def value(self) -> Any:
+        if self.content is None:
+            return self.other.value
+        return {**self.fields, "content": self.content.value}
 
 
 def added_up(kept: Any, value: Any) -> Any:
-    """``value`` added to ``kept``, the value so far of one field of a stream: text and lists add up, and any other
-    value replaces ``kept``. Purpose: a fold keeps a field that it has no rule for as the stream sent it."""
-    if isinstance(value, str) and (kept is None or isinstance(kept, str)):
-        return (kept or "") + value
-    if isinstance(value, list) and isinstance(kept, list):
-        return kept + value
-    return value
+    """``value`` added to ``kept``, the value so far of one field of a stream, by the rule of :class:`FieldSum`."""
+    total = FieldSum()
+    total.add(kept)
+    total.add(value)
+    return total.value
+
+
+def add_to_field(fields: dict[str, Any], name: str, value: Any) -> None:
+    """Add ``value`` to the field ``name`` of ``fields``. The field is a :class:`StreamedField` from then on: the one
+    that it was, or a :class:`FieldSum` that starts with the value that it had."""
+    total = fields.get(name)
+    if not isinstance(total, StreamedField):
+        kept, total = total, FieldSum()
+        total.add(kept)
+        fields[name] = total
+    total.add(value)
+
+
+def summed_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """``fields`` with the value of each :class:`StreamedField` in its place."""
+    return {name: value.value if isinstance(value, StreamedField) else value for name, value in fields.items()}
+
+
+class ReasoningDetails:
+    """The ``reasoning_details`` of a streamed message: its fragments joined by index (or id).
+
+    Values: ``details`` holds the joined details in the order of their first fragment. A detail that joined text is a
+    dict with a :class:`FieldSum` for that text, so read the details from :attr:`value`. The ``text``, ``summary``,
+    ``signature`` and ``data`` of the fragments of one detail add up. Each other field keeps its last value, and a
+    null replaces no value. A fragment without an index and an id, or one that is not an object, stays a detail of
+    its own.
+    Purpose: a choice of a :class:`StreamFold` keeps its details in one, and :func:`merge_reasoning_details` joins two
+    lists with it.
+    """
+
+    def __init__(self, details: Sequence[Any] = ()) -> None:
+        self.details: list[Any] = [dict(detail) if isinstance(detail, Mapping) else detail for detail in details]
+
+    def add(self, fragments: Sequence[Any]) -> None:
+        """Join ``fragments``, the ``reasoning_details`` of one delta."""
+        for fragment in fragments:
+            if not isinstance(fragment, Mapping):
+                self.details.append(fragment)
+                continue
+            key = "index" if fragment.get("index") is not None else "id" if fragment.get("id") is not None else None
+            target = None
+            if key is not None:
+                target = next(
+                    (item for item in self.details if isinstance(item, dict) and item.get(key) == fragment[key]), None
+                )
+            if target is None:
+                self.details.append(dict(fragment))
+                continue
+            for name, value in fragment.items():
+                if value is None and target.get(name) is not None:
+                    continue
+                if name in ("text", "summary", "signature", "data") and isinstance(value, str):
+                    add_to_field(target, name, value)
+                else:
+                    target[name] = value
+
+    @property
+    def value(self) -> list[Any]:
+        """The joined details."""
+        return [summed_fields(detail) if isinstance(detail, dict) else detail for detail in self.details]
+
+
+def merge_reasoning_details(details: list[Any], fragments: Sequence[Any]) -> None:
+    """Join provider detail fragments into the list ``details`` by index or id (:class:`ReasoningDetails`). The list
+    then holds new dicts, so the ones that it held before do not change."""
+    joined = ReasoningDetails(details)
+    joined.add(fragments)
+    details[:] = joined.value
 
 
 class StreamFold:
@@ -325,7 +450,7 @@ class StreamFold:
 
     - **Chat Completions chunks.** Content and tool-call arguments add up by
       choice index and tool-call index. ``reasoning_details`` fragments join by
-      their index or id (:func:`merge_reasoning_details`). Every other delta
+      their index or id (:class:`ReasoningDetails`). Every other delta
       field keeps its own name: text adds up, another value replaces the one
       before it. Each other field of a choice adds up the same way, lists too
       (``token_ids``), and ``logprobs.content`` adds up. Each other field of a
@@ -363,6 +488,7 @@ class StreamFold:
         self.created = 0
         self.usage: dict[str, Any] | None = None
         self.extra: dict[str, Any] = {}
+        #: Each choice by index. A field that adds up is a ``StreamedField`` in its ``fields`` and ``choice``.
         self.choices: dict[int, dict[str, Any]] = {}
         # Responses
         self.terminal_response: dict[str, Any] | None = None
@@ -371,8 +497,9 @@ class StreamFold:
         self.output_text: list[str] = []
         # Anthropic Messages
         self.message: dict[str, Any] | None = None
+        #: Each content block by index, with a ``StreamedField`` for a field that got a delta.
         self.blocks: dict[int, dict[str, Any]] = {}
-        self.partial_json: dict[int, str] = {}
+        self.partial_json: dict[int, list[str]] = {}
 
     def add(self, event: Mapping[str, Any]) -> None:
         """Fold one event of the reply."""
@@ -409,7 +536,7 @@ class StreamFold:
                     "role": None,
                     "content": [],
                     "tool_calls": {},
-                    "reasoning_details": [],
+                    "reasoning_details": ReasoningDetails(),
                     "finish_reason": None,
                     "fields": {},
                     "choice": {},
@@ -421,26 +548,18 @@ class StreamFold:
             if isinstance(delta.get("content"), str):
                 slot["content"].append(delta["content"])
             if isinstance(delta.get("reasoning_details"), list):
-                merge_reasoning_details(slot["reasoning_details"], delta["reasoning_details"])
+                slot["reasoning_details"].add(delta["reasoning_details"])
             for field, value in delta.items():
                 if field in FOLDED_DELTA_FIELDS or value is None:
                     continue
                 if value != "" or field in slot["fields"]:
-                    slot["fields"][field] = added_up(slot["fields"].get(field), value)
+                    add_to_field(slot["fields"], field, value)
             for field, value in choice.items():
                 if field in CHOICE_FIELDS or value is None:
                     continue
-                kept = slot["choice"].get(field)
-                if (
-                    field == "logprobs"
-                    and isinstance(value, dict)
-                    and isinstance(kept, dict)
-                    and isinstance(value.get("content"), list)
-                    and isinstance(kept.get("content"), list)
-                ):
-                    slot["choice"][field] = {**kept, **value, "content": kept["content"] + value["content"]}
-                else:
-                    slot["choice"][field] = added_up(kept, value)
+                if field == "logprobs" and field not in slot["choice"]:
+                    slot["choice"][field] = LogprobsSum()
+                add_to_field(slot["choice"], field, value)
             for call in delta.get("tool_calls") or []:
                 call_slot = slot["tool_calls"].setdefault(
                     call.get("index", 0), {"id": None, "type": None, "name": [], "arguments": []}
@@ -501,28 +620,34 @@ class StreamFold:
                 if field == "type" or value is None:
                     continue
                 if field == "partial_json" and isinstance(value, str):
-                    self.partial_json[index] = self.partial_json.get(index, "") + value
+                    self.partial_json.setdefault(index, []).append(value)
                 elif field == "citation":
-                    block.setdefault("citations", []).append(value)
+                    add_to_field(block, "citations", [value])
                 else:
-                    block[field] = added_up(block.get(field), value)
+                    add_to_field(block, field, value)
         elif kind == "content_block_stop" and index in self.partial_json:
             self.finish_tool_input(index)
 
     def finish_tool_input(self, index: int) -> None:
-        """Set the ``input`` of tool block ``index`` from its ``input_json_delta`` text.
+        """Set the ``input`` of tool block ``index`` from its ``input_json_delta`` text (:meth:`with_tool_input`)."""
+        self.blocks[index] = self.with_tool_input(self.blocks[index], self.partial_json.pop(index))
+
+    @staticmethod
+    def with_tool_input(block: Mapping[str, Any], parts: Sequence[str]) -> dict[str, Any]:
+        """A copy of the tool block ``block`` with the ``input`` that the ``input_json_delta`` texts ``parts`` hold.
 
         Text that does not parse, such as the arguments of an interrupted
         stream, stays as the block's ``partial_json``, and the block loses the
         empty ``input`` placeholder of its ``content_block_start``.
         """
-        text = self.partial_json.pop(index)
-        block = self.blocks.setdefault(index, {"type": "tool_use"})
+        text = "".join(parts)
+        block = dict(block)
         try:
             block["input"] = json.loads(text) if text else {}
         except json.JSONDecodeError:
             block.pop("input", None)
             block["partial_json"] = text
+        return block
 
     @property
     def response(self) -> dict[str, Any] | None:
@@ -556,19 +681,21 @@ class StreamFold:
             base = self.last_response if self.last_response is not None else {"object": "response"}
             return {**base, "status": base.get("status", "incomplete"), "output": items}
         if self.message is not None or self.blocks:
-            for index in list(self.partial_json):
-                self.finish_tool_input(index)
+            # The text of an unfinished tool block stays in the fold, so that a read does not cut its input in two.
+            blocks = dict(self.blocks)
+            for index, parts in self.partial_json.items():
+                blocks[index] = self.with_tool_input(blocks[index], parts)
             message = self.message if self.message is not None else {"type": "message", "role": "assistant"}
-            return {**message, "content": [self.blocks[index] for index in sorted(self.blocks)]}
+            return {**message, "content": [summed_fields(blocks[index]) for index in sorted(blocks)]}
         if not self.choices and self.usage is None:
             return self.error
         choices = []
         for index in sorted(self.choices):
             slot = self.choices[index]
             message: dict[str, Any] = {"role": slot["role"] or "assistant", "content": "".join(slot["content"])}
-            message.update({field: value for field, value in slot["fields"].items() if value != ""})
-            if slot["reasoning_details"]:
-                message["reasoning_details"] = slot["reasoning_details"]
+            message.update({field: value for field, value in summed_fields(slot["fields"]).items() if value != ""})
+            if slot["reasoning_details"].details:
+                message["reasoning_details"] = slot["reasoning_details"].value
             if slot["tool_calls"]:
                 message["tool_calls"] = [
                     {
@@ -578,7 +705,14 @@ class StreamFold:
                     }
                     for _, call_slot in sorted(slot["tool_calls"].items())
                 ]
-            choices.append({"index": index, "message": message, "finish_reason": slot["finish_reason"], **slot["choice"]})
+            choices.append(
+                {
+                    "index": index,
+                    "message": message,
+                    "finish_reason": slot["finish_reason"],
+                    **summed_fields(slot["choice"]),
+                }
+            )
         completion: dict[str, Any] = {
             **self.extra,
             "id": self.id,

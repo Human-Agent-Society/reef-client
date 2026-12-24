@@ -85,3 +85,36 @@ def test_record_quotes_the_scenario_and_the_id(reef):
     with pytest.raises(ReefClientError) as error:
         reef.record("my/scenario", "gone")
     assert error.value.status == 404
+
+
+ENVELOPE = {
+    "error": {"code": "model_not_ready", "message": "the model loads", "retryable": True, "details": {}},
+    "request_id": "4f0c",
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "message", "retryable", "request_id"),
+    [
+        (json.dumps(ENVELOPE), "model_not_ready", "the model loads", True, "4f0c"),
+        ("model_not_ready: the model loads", "model_not_ready", "the model loads", None, None),
+        ("action_conflict: two\nlines: here", "action_conflict", "two\nlines: here", None, None),
+        ("unknown scenario 'math'", None, "unknown scenario 'math'", None, None),
+        ("tree: a path is no string", None, "tree: a path is no string", None, None),
+        ("404: Not Found", None, "404: Not Found", None, None),
+        ('{"error": {"message": "slow down", "code": "rate"}}', "rate", "slow down", None, None),
+        ('{"error": {"type": "inference_starting", "message": "wait"}}', "inference_starting", "wait", None, None),
+        ('{"error": {"type": "bad", "code": null, "message": "no"}}', "bad", "no", None, None),
+        ('{"error": {"code": 402, "message": "no credits"}}', None, "no credits", None, None),
+        ('{"error": "Trace body is unavailable."}', None, "Trace body is unavailable.", None, None),
+        ('{"detail": "x"}', None, '{"detail": "x"}', None, None),
+        ('["x"]', None, '["x"]', None, None),
+        ("", None, "", None, None),
+    ],
+)
+def test_an_error_reads_the_code_and_the_message_of_each_body(body, code, message, retryable, request_id):
+    error = ReefClientError(409, body, "application/json; charset=utf-8")
+    assert (error.code, error.message, error.retryable, error.request_id) == (code, message, retryable, request_id)
+    # What callers of an earlier release read stays.
+    assert (error.status, error.body, error.content_type) == (409, body, "application/json")
+    assert str(error) == f"Reef service returned 409: {body}"

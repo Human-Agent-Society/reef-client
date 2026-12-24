@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from reef_client import record_import
 from reef_client.record_import import (
     MAX_REQUEST_BYTES,
     import_records_file,
@@ -201,3 +202,26 @@ def test_standalone_command_uploads_and_resumes_without_server_dependencies(tmp_
         finally:
             server.shutdown()
             worker.join(timeout=5)
+
+
+def test_the_command_takes_the_url_from_the_option_else_the_variable(monkeypatch, capsys):
+    urls = []
+    monkeypatch.setattr(
+        record_import,
+        "import_records_file",
+        lambda _path, *, url, **_options: urls.append(url) or 0,
+    )
+    command = ["records.jsonl", "--scenario", "s"]
+    monkeypatch.setenv("REEF_URL", "http://variable.invalid")
+    record_import.main(command)
+    record_import.main([*command, "--url", "http://option.invalid"])
+    assert urls == ["http://variable.invalid", "http://option.invalid"]
+    for unset in ("", None):
+        if unset is None:
+            monkeypatch.delenv("REEF_URL")
+        else:
+            monkeypatch.setenv("REEF_URL", unset)
+        with pytest.raises(SystemExit) as stopped:
+            record_import.main(command)
+        assert stopped.value.code == 2 and "REEF_URL" in capsys.readouterr().err
+    assert len(urls) == 2
