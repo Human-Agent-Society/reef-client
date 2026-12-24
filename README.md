@@ -42,6 +42,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
   `Reef.model_token` are the base URL and the key for a client that calls the
   model that the scenario serves. Install it in the
   recipe's image with `pip install reef-client`.
+- [`verifier.py`](reef_client/verifier.py) writes the model calls of a task's
+  verifier, such as a judge's, where Reef reads them
+  (`append_verifier_call`). It needs no other file of the package, so a task
+  can copy it into its tests directory.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
 - [`provider_protocol.py`](reef_client/provider_protocol.py) holds the
