@@ -82,7 +82,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   connection to the upstream is probed each minute while it is silent (TCP
   keepalive), so a NAT or a load balancer does not forget it while the model
   thinks, and each write to the agent leaves at once (`TCP_NODELAY`). It
-  relays `HEAD` and `OPTIONS` too, a `HEAD` without a body. Its
+  relays `HEAD` and `OPTIONS` too, a `HEAD` without a body. A client that
+  takes none of its answer for `--send-timeout SECONDS` (60 by default) counts
+  as gone: the call is still captured, and its thread is free. Its
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
   its own routes uses alone (`Relay`, `Exchange`), and its capture store is
   [`capture.py`](reef_client/capture.py).

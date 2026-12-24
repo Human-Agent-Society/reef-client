@@ -14,7 +14,7 @@ import json
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any
@@ -57,6 +57,11 @@ HEARTBEAT = b": ping\n\n"
 LAST_CHUNK = b"0\r\n\r\n"
 #: What a failed connection to the upstream raises, on the request or while its answer is read.
 UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
+#: What a write to a client that is gone raises: its connection is closed or reset, or with ``send_timeout_s`` it
+#: took nothing for that long.
+CLIENT_GONE = (ConnectionError, TimeoutError)
+#: The bytes of one write to a client under ``send_timeout_s``.
+SEND_PIECE = 65536
 
 
 def end_to_end_headers(headers: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -169,6 +174,11 @@ class Relay:
     ``read_streams=False`` is for a caller that will not read the exchange of a streamed answer: the relay then
     passes the stream on without reading its events, the ``response`` of the exchange is None, and its ``receipt`` is
     the one of the response header alone. A buffered answer is read either way.
+
+    With ``send_timeout_s``, a client that takes less than ``SEND_PIECE`` bytes of an answer in that many seconds
+    counts as gone, for the time of ``forward``: a client that stops reading in the middle of a long answer, a stopped process for example,
+    otherwise holds the relay, its thread and the upstream's answer for as long as its connection stays open, and
+    the exchange never comes. Without it, a write waits for the client without limit.
     """
 
     def __init__(
@@ -179,14 +189,18 @@ class Relay:
         early_sse_head: bool = True,
         heartbeat_s: float | None = None,
         read_streams: bool = True,
+        send_timeout_s: float | None = None,
     ):
         if heartbeat_s is not None and heartbeat_s <= 0:
             raise ValueError("heartbeat_s must be positive")
+        if send_timeout_s is not None and send_timeout_s <= 0:
+            raise ValueError("send_timeout_s must be positive")
         self.client = client
         self.timeout_s = timeout_s
         self.early_sse_head = early_sse_head
         self.heartbeat_s = heartbeat_s
         self.read_streams = read_streams
+        self.send_timeout_s = send_timeout_s
         self.client_gone = False
         self.sse_head_sent = False
         # The heartbeat writes from a thread of its own. ``writing`` makes each write to the client whole, and
@@ -222,8 +236,8 @@ class Relay:
             self.client.send_header("Content-Length", str(length))
         try:
             self.client.end_headers()
-        except ConnectionError:
-            self.client_gone = True
+        except CLIENT_GONE:
+            self.lose_client()
 
     def reply_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode()
@@ -250,19 +264,48 @@ class Relay:
             if self.client.command == "HEAD":
                 return True  # the answer to a HEAD ends with its head
             try:
-                self.client.wfile.write(data)
-            except ConnectionError:
-                self.client_gone = True
+                if self.send_timeout_s is None:
+                    self.client.wfile.write(data)
+                else:
+                    # The timeout of a connection bounds a whole write, so a long answer goes out in pieces: a
+                    # client that reads slowly is not one that is gone.
+                    view = memoryview(data)
+                    for start in range(0, len(view), SEND_PIECE):
+                        self.client.wfile.write(view[start : start + SEND_PIECE])
+            except CLIENT_GONE:
+                self.lose_client()
                 return False
             self.last_write = time.monotonic()
             return True
+
+    def lose_client(self) -> None:
+        """Record that the client is gone. A write that it did not take whole leaves its connection in the middle of
+        an answer, so the connection takes no other request."""
+        self.client_gone = True
+        self.client.close_connection = True
+
+    @contextlib.contextmanager
+    def bounded_writes(self) -> Iterator[None]:
+        """Give each write to the client ``send_timeout_s``, and the connection its own timeout back at the end: the
+        wait for the client's next request is not a write."""
+        if self.send_timeout_s is None:
+            yield
+            return
+        connection = self.client.connection
+        before = connection.gettimeout()
+        connection.settimeout(self.send_timeout_s)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):  # the connection is closed
+                connection.settimeout(before)
 
     def write_chunk(self, data: bytes, *, between_events: bool | None = None) -> None:
         """Write ``data`` as one chunk of a chunked body. ``between_events`` says whether the stream stands between
         two events after it, when the caller knows: the heartbeat writes only there."""
         with self.writing:
             if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
-                with contextlib.suppress(ConnectionError):
+                with contextlib.suppress(*CLIENT_GONE):
                     self.client.wfile.flush()
             if between_events is not None:
                 self.between_events = between_events
@@ -313,7 +356,7 @@ class Relay:
         (it is not known yet) — it stays available in the capture.
         """
         self.send_head(200, SSE_HEAD)
-        with contextlib.suppress(ConnectionError):
+        with contextlib.suppress(*CLIENT_GONE):
             self.client.wfile.flush()
         self.sse_head_sent = True
         self.start_heartbeat()
@@ -357,6 +400,20 @@ class Relay:
         answer finds what ``on_exchange`` kept, a capture for example. It is not called when the upstream did not
         answer, or stopped in the middle of a stream: the exchange then has its ``error``.
         """
+        with self.bounded_writes():
+            return self.forward_once(method, url, body, headers, client_stream, include_usage, on_exchange)
+
+    def forward_once(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+        client_stream: bool,
+        include_usage: bool,
+        on_exchange: Callable[[Exchange], None] | None,
+    ) -> Exchange:
+        """``forward``, whose text says what it does, without the bound on the writes."""
         parsed = urlsplit(url)
         target = parsed.path or "/"
         if parsed.query:
@@ -504,12 +561,14 @@ class Relay:
 
 
 __all__ = [
+    "CLIENT_GONE",
     "HEARTBEAT",
     "HOP_BY_HOP",
     "KEEP_ALIVE_PROBES",
     "KEEP_ALIVE_S",
     "LAST_CHUNK",
     "RECEIPT_HEADER",
+    "SEND_PIECE",
     "SSE_HEAD",
     "UPSTREAM_ERRORS",
     "Exchange",

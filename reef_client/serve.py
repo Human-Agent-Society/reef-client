@@ -17,6 +17,11 @@ for the hand-rolled version this subsumes):
 * **A heartbeat, when asked for** — with ``--heartbeat SECONDS`` a stream that
   has been silent that long gets an SSE comment between its events, so a proxy
   that closes an idle connection keeps it open while the engine pauses.
+* **A client that stops reading is let go** — one that takes no byte of its
+  answer for ``--send-timeout SECONDS`` (60 by default) counts as gone: the
+  sidecar reads the rest of the upstream's answer, captures the call, and
+  frees its thread, where it would otherwise wait for as long as the
+  client's connection stays open.
 
     python -m reef_client.serve --listen 29100 --upstream http://127.0.0.1:29000
 
@@ -150,12 +155,17 @@ class ServeConfig:
     # the agent and the sidecar that closes an idle connection keeps a stream open while the engine pauses. None
     # sends none.
     heartbeat_s: float | None = None
+    # The seconds in which a client must take some of its answer (``Relay``, ``send_timeout_s``), or it counts as
+    # gone; None waits without limit.
+    send_timeout_s: float | None = 60.0
 
     def __post_init__(self) -> None:
         if not self.upstream:
             raise ValueError("upstream must be non-empty")
         if self.heartbeat_s is not None and self.heartbeat_s <= 0:
             raise ValueError("heartbeat_s must be positive")
+        if self.send_timeout_s is not None and self.send_timeout_s <= 0:
+            raise ValueError("send_timeout_s must be positive")
         if urlsplit(self.upstream).scheme not in ("http", "https"):
             raise ValueError(f"upstream must be an http or https URL, got {self.upstream!r}")
 
@@ -400,7 +410,13 @@ class ServeHandler(BaseHTTPRequestHandler):
             )
 
         # A stream of a call that is not captured goes through unread: nothing would use what it adds up to.
-        Relay(self, timeout_s=config.timeout_s, heartbeat_s=config.heartbeat_s, read_streams=captured).forward(
+        Relay(
+            self,
+            timeout_s=config.timeout_s,
+            heartbeat_s=config.heartbeat_s,
+            read_streams=captured,
+            send_timeout_s=config.send_timeout_s,
+        ).forward(
             self.command,
             state.upstream_root + forward_path,
             forward_body,
@@ -477,6 +493,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         metavar="SECONDS",
         help="write a comment into a stream that has been silent this long, so a proxy does not close it as idle",
     )
+    parser.add_argument(
+        "--send-timeout",
+        type=float,
+        default=60.0,
+        metavar="SECONDS",
+        help="count a client as gone when it takes no byte of its answer for this long (default 60); 0 waits "
+        "without limit",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -489,6 +513,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             capture_paths=() if args.no_capture else ("/v1/chat/completions",),
             timeout_s=args.timeout,
             heartbeat_s=args.heartbeat,
+            send_timeout_s=args.send_timeout or None,
         )
     except ValueError as exc:
         parser.error(str(exc))
