@@ -88,6 +88,25 @@ def test_a_rename_in_case_alone_keeps_the_file(tmp_path: Path, old: str, new: st
     assert list(install.record["files"]) == [f"claude/{new}"]
 
 
+@pytest.mark.parametrize(
+    ("old", "new"), [("Skills/a/x.md", "skills/a/x.md"), ("skills/a/x.md", "skills"), ("skills", "skills/a/x.md")]
+)
+def test_a_directory_that_changes_case_or_becomes_a_file_is_replaced(tmp_path: Path, old: str, new: str) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    for artifact, path in (("r1", old), ("r2", new)):
+        install.install({"artifact_id": artifact, "files": {path: "Be brief.\n"}, "run": {}, "synced": []})
+    installed = [path for path in (tmp_path / "s").rglob("*") if path.is_file() and path.name != ".reef-install.json"]
+    assert [path.relative_to(tmp_path / "s").as_posix() for path in installed] == [new]
+
+
+def test_a_removal_keeps_a_directory_that_holds_a_file_of_the_person(tmp_path: Path) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install({"artifact_id": "r1", "files": {"skills/a/x.md": "Be brief.\n"}, "run": {}, "synced": []})
+    (tmp_path / "s" / "skills" / "mine.md").write_text("mine\n")
+    install.install({"artifact_id": "r2", "files": {}, "run": {}, "synced": []})
+    assert [path.name for path in (tmp_path / "s" / "skills").iterdir()] == ["mine.md"]
+
+
 def test_a_sync_writes_no_file_for_the_files_it_sent_and_none_under_a_session(tmp_path: Path, monkeypatch) -> None:
     install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
     base = {"artifact_id": "r1", "files": {"claude/CLAUDE.md": "Be brief.\n"}, "run": {}, "synced": SYNCED}

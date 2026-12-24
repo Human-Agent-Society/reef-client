@@ -423,7 +423,16 @@ class HarnessInstall:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
         for path in removed:
-            (self.directory / path).unlink(missing_ok=True)
+            target = self.directory / path
+            target.unlink(missing_ok=True)
+            # A directory that this leaves empty goes too: its name can be a file of the manifest, or differ in case.
+            for parent in target.parents:
+                if parent == self.directory:
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
         # Compare after the removals: on a case-insensitive filesystem a removed path, such as CLAUDE.md, can be the
         # file of a path of the manifest, such as claude.md, which then needs writing again.
         written = [path for path in self.differing(manifest) if path in files]
