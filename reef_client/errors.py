@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 
 #: The text body ``"<code>: <message>"`` of some refusals. Each code of Reef in this form has two or more words, so a
 #: message that starts with one word and a colon, such as ``"tree: ..."``, names no code.
@@ -63,6 +64,25 @@ class ReefClientError(RuntimeError):
             self.request_id = answer["request_id"]
 
 
+#: The statuses of an answer that says nothing about the request: the service, or what stands before it, could not
+#: answer now.
+TRANSIENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def is_transient(error: BaseException) -> bool:
+    """Whether the same read can pass a moment later: the connection failed or was cut, or the answer has one of
+    ``TRANSIENT_STATUSES``. A refusal that Reef itself marks goes by its ``retryable``."""
+    if isinstance(error, ReefClientError):
+        if error.retryable is not None:
+            return error.retryable
+        return error.status in TRANSIENT_STATUSES
+    if isinstance(error, OSError):  # ``urllib``'s own error, a refused or reset connection, a timeout
+        return True
+    # An answer that was cut in its body. ``http.client`` is loaded once a request was sent, and not before.
+    client = sys.modules.get("http.client")
+    return client is not None and isinstance(error, client.HTTPException)
+
+
 class ReportCheckError(ReefClientError):
     """A report that the scenario's ``report_schema`` refuses, found before the client sends it.
 
@@ -75,4 +95,4 @@ class ReportCheckError(ReefClientError):
         self.args = (message,)
 
 
-__all__ = ["CODED_TEXT", "ReefClientError", "ReportCheckError"]
+__all__ = ["CODED_TEXT", "TRANSIENT_STATUSES", "ReefClientError", "ReportCheckError", "is_transient"]

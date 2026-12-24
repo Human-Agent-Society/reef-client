@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import sys
+from functools import partial
 import time
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from reef_client._http import bearer, json_answer, merged_headers, quote, send, with_query
+from reef_client._http import OUTAGE_S, Patience, bearer, json_answer, merged_headers, quote, send, with_query
 from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO
 from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
 from reef_client.report_schema import (
@@ -115,6 +116,7 @@ class ReefClient:
         poll_interval_s: float = 2.0,
         operation: str | None = "training",
         require_activated: bool = True,
+        outage_s: float = OUTAGE_S,
     ) -> dict[str, Any]:
         """Wait for the first commit after ``after_commit_number`` that matches, and return it.
 
@@ -126,16 +128,24 @@ class ReefClient:
 
         The client reads every page of commits each ``poll_interval_s`` seconds. It raises ``TimeoutError`` when no
         commit matches within ``timeout_s`` seconds, and ``ReefClientError`` when Reef refuses a read.
+
+        Once a read was answered, the wait sits out reads that fail in a way that can pass: a connection that fails,
+        or an answer such as 502 or 503 while Reef restarts (``reef_client.errors.is_transient``). It raises the
+        failure when the reads have failed for ``outage_s`` seconds in a row, 600 by default; with 0 it raises the
+        first one.
         """
         if after_commit_number < 0 or timeout_s < 0 or poll_interval_s <= 0:
             raise ValueError("after_commit_number and timeout_s must be non-negative and poll_interval_s positive")
+        patience = Patience(outage_s)
         deadline = time.monotonic() + timeout_s
         cursor: int | None = after_commit_number
         last_seen: dict[str, Any] | None = None
         while True:
             # A commit never changes, so the next poll reads only the commits after the last one seen.
             while cursor is not None:
-                page = self.commits(scenario, after_commit_number=cursor, limit=100)
+                page = patience.read(partial(self.commits, scenario, after_commit_number=cursor, limit=100))
+                if page is None:
+                    break  # no answer: the same page again after the pause
                 for commit in page["commits"]:
                     if (operation is None or commit["operation"] == operation) and (
                         commit["activated"] or not require_activated
@@ -143,7 +153,8 @@ class ReefClient:
                         return commit
                     last_seen = commit
                 cursor = page["next_after_commit_number"]
-            cursor = after_commit_number if last_seen is None else last_seen["commit_number"]
+            else:
+                cursor = after_commit_number if last_seen is None else last_seen["commit_number"]
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 wanted = " ".join(
@@ -157,8 +168,8 @@ class ReefClient:
                 )
                 raise TimeoutError(
                     f"scenario {scenario!r} made no {wanted} after commit {after_commit_number} within "
-                    f"{timeout_s:g} s; {seen}"
-                )
+                    f"{timeout_s:g} s; {seen}{patience.unanswered() if patience.error else ''}"
+                ) from patience.error
             time.sleep(min(poll_interval_s, remaining_s))
 
     def inference_status(self, scenario: str, *, model: str | None = None) -> dict[str, Any]:
@@ -178,29 +189,35 @@ class ReefClient:
         timeout_s: float,
         poll_interval_s: float = 1.0,
         model: str | None = None,
+        outage_s: float = OUTAGE_S,
     ) -> dict[str, Any]:
         """Wait until ``inference_status`` says ``ready``, and return that status.
 
         Point the client at the URL that answers ``inference_status``: the inference service in a split deployment.
         It raises ``RuntimeError`` with Reef's ``error`` when the start failed, ``TimeoutError`` when the artifact is
         not ready within ``timeout_s`` seconds, and ``ReefClientError`` when Reef refuses the read, such as 404 for an
-        unknown scenario.
+        unknown scenario. Like ``wait_for_commit``, it sits out reads that fail in a way that can pass, for
+        ``outage_s`` seconds in a row, once a read was answered.
         """
         if timeout_s < 0 or poll_interval_s <= 0:
             raise ValueError("timeout_s must be non-negative and poll_interval_s positive")
+        patience = Patience(outage_s)
         deadline = time.monotonic() + timeout_s
+        state = ""
         while True:
-            status = self.inference_status(scenario, model=model)
-            if status["state"] == "ready":
-                return status
-            if status["state"] == "failed":
-                raise RuntimeError(f"inference of scenario {scenario!r} failed to start: {status.get('error')}")
+            status = patience.read(partial(self.inference_status, scenario, model=model))
+            if status is not None:
+                state = status["state"]
+                if state == "ready":
+                    return status
+                if state == "failed":
+                    raise RuntimeError(f"inference of scenario {scenario!r} failed to start: {status.get('error')}")
             remaining_s = deadline - time.monotonic()
             if remaining_s <= 0:
                 raise TimeoutError(
-                    f"inference of scenario {scenario!r} is still {status['state']} after {timeout_s:g} s; "
-                    "read the Reef logs"
-                )
+                    f"inference of scenario {scenario!r} is still {state} after {timeout_s:g} s; "
+                    f"read the Reef logs{patience.unanswered() if patience.error else ''}"
+                ) from patience.error
             time.sleep(min(poll_interval_s, remaining_s))
 
     def check_report(self, scenario: str, payload: Mapping[str, Any]) -> None:

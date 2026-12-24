@@ -35,7 +35,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, TypeVar
 
-from reef_client._http import bearer, json_answer, quote, send, with_query
+from reef_client._http import OUTAGE_S, Patience, bearer, json_answer, quote, send, with_query
 from reef_client.errors import ReefClientError
 
 #: False when the program runs; a type checker reads the block below it as true.
@@ -566,11 +566,17 @@ class Reef:
         """Where the training of the ``train`` action ``key`` stands."""
         return Training.from_json(key, self.request("GET", f"/train/{quote(key)}"))
 
-    def wait(self, key: str, *, timeout_s: float | None = None, poll_s: float = 5.0) -> Training:
+    def wait(
+        self, key: str, *, timeout_s: float | None = None, poll_s: float = 5.0, outage_s: float = OUTAGE_S
+    ) -> Training:
         """Read the training of ``key`` every ``poll_s`` seconds until it ended; ``TimeoutError`` after ``timeout_s``.
         A long job outlives a round: a script can instead end the round with ``resume_when(done=key)``.
-        ``wait_evaluation`` waits for an evaluation, which may have the same key."""
-        return wait_until_ended(lambda: self.training(key), f"the training {key!r}", timeout_s, poll_s)
+        ``wait_evaluation`` waits for an evaluation, which may have the same key.
+
+        Once a read was answered, the wait sits out reads that fail in a way that can pass, such as a connection
+        that fails or a 503 while Reef restarts (``reef_client.errors.is_transient``). It raises the failure when
+        the reads have failed for ``outage_s`` seconds in a row, 600 by default; with 0 it raises the first one."""
+        return wait_until_ended(lambda: self.training(key), f"the training {key!r}", timeout_s, poll_s, outage_s)
 
     def evaluate(
         self,
@@ -643,11 +649,17 @@ class Reef:
         )
 
     def wait_evaluation(
-        self, key: str, *, script: str | None = None, timeout_s: float | None = None, poll_s: float = 5.0
+        self,
+        key: str,
+        *,
+        script: str | None = None,
+        timeout_s: float | None = None,
+        poll_s: float = 5.0,
+        outage_s: float = OUTAGE_S,
     ) -> Evaluation:
         """``wait`` for the evaluation of ``key``, which ``script`` started."""
         return wait_until_ended(
-            lambda: self.evaluation(key, script=script), f"the evaluation {key!r}", timeout_s, poll_s
+            lambda: self.evaluation(key, script=script), f"the evaluation {key!r}", timeout_s, poll_s, outage_s
         )
 
     def evaluation_rollout(
@@ -790,17 +802,28 @@ def evaluation_path(key: str, below: str = "", **query: str | int | None) -> str
 Started = TypeVar("Started", Training, Evaluation)
 
 
-def wait_until_ended(read: Callable[[], Started], name: str, timeout_s: float | None, poll_s: float) -> Started:
+def wait_until_ended(
+    read: Callable[[], Started], name: str, timeout_s: float | None, poll_s: float, outage_s: float = OUTAGE_S
+) -> Started:
     """``read`` every ``poll_s`` seconds until what it reads ended; ``TimeoutError`` with ``name`` after
-    ``timeout_s``."""
+    ``timeout_s``. A read that fails in a way that can pass is sat out as ``Patience`` has it, for ``outage_s``
+    seconds in a row."""
+    patience = Patience(outage_s)
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
-    while not (value := read()).ended:
+    state = ""  # of the last read that was answered: the first one is, or its failure is raised
+    while True:
+        value = patience.read(read)
+        if value is not None:
+            if value.ended:
+                return value
+            state = value.state
         remaining_s = poll_s if deadline is None else deadline - time.monotonic()
         if remaining_s <= 0:
-            raise TimeoutError(f"{name} is {value.state} after {timeout_s} s")
+            raise TimeoutError(
+                f"{name} is {state} after {timeout_s} s{patience.unanswered() if patience.error else ''}"
+            ) from patience.error
         # The last wait ends at the deadline: a ``timeout_s`` shorter than ``poll_s`` is not a wait of ``poll_s``.
         time.sleep(min(poll_s, remaining_s))
-    return value
 
 
 __all__ = [

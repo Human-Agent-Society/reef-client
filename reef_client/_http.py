@@ -8,11 +8,12 @@ reads the answer the same way. ``urllib`` honors the proxy variables of the envi
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, TypeVar
 
-from reef_client.errors import ReefClientError
+from reef_client.errors import ReefClientError, is_transient
 from reef_client.headers import USER_AGENT
 
 
@@ -86,6 +87,51 @@ def send(
                     "address: give the client the address that answers"
                 )
             raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
+
+
+#: The seconds for which a wait reads on while no read is answered, when it is told no other number.
+OUTAGE_S = 600.0
+
+Read = TypeVar("Read")
+
+
+class Patience:
+    """How a wait that reads again and again treats a read that fails.
+
+    A wait for a training runs for hours, and Reef can restart in that time, or the network can drop a connection:
+    the wait should not end on one read that fails. So a read that fails in a way that can pass (``is_transient``)
+    counts as no news, for as long as the reads have failed for less than ``outage_s`` seconds in a row. Two failures
+    still end the wait at once: one before any read was answered, since nothing shows yet that the address and the
+    token are right, and one that will not pass, such as a 404.
+
+    ``read`` runs one read and returns its value, or None for a failure that the wait sits out; ``error`` is then
+    that failure, and None again after the next read that is answered.
+    """
+
+    def __init__(self, outage_s: float) -> None:
+        if outage_s < 0:
+            raise ValueError("outage_s must be non-negative")
+        self.outage_s = outage_s
+        self.answered = False
+        self.failing_since: float | None = None
+        self.error: Exception | None = None
+
+    def read(self, read: Callable[[], Read]) -> Read | None:
+        try:
+            value = read()
+        except Exception as error:
+            now = time.monotonic()
+            since = now if self.failing_since is None else self.failing_since
+            if not self.answered or not is_transient(error) or now - since >= self.outage_s:
+                raise
+            self.failing_since, self.error = since, error
+            return None
+        self.answered, self.failing_since, self.error = True, None, None
+        return value
+
+    def unanswered(self) -> str:
+        """What a wait that ends while its reads fail adds to its own message."""
+        return f"; Reef has not answered for {time.monotonic() - (self.failing_since or 0):.0f} s: {self.error}"
 
 
 def json_answer(body: bytes) -> Any:
