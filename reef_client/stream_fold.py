@@ -36,6 +36,10 @@ MESSAGE_DELTA_FIELDS = ("type", "delta", "usage")
 CHUNK_FIELDS = ("id", "object", "created", "model", "choices", "usage", "reef")
 #: The choice fields that ``StreamFold`` reads by their own rules.
 CHOICE_FIELDS = ("index", "delta", "finish_reason")
+#: The three tuples above as sets, for the fold, which asks of each field of each token whether it is in one.
+_FOLDED_DELTA_FIELDS = frozenset(FOLDED_DELTA_FIELDS)
+_CHUNK_FIELDS = frozenset(CHUNK_FIELDS)
+_CHOICE_FIELDS = frozenset(CHOICE_FIELDS)
 
 
 class StreamedField(ABC):
@@ -296,7 +300,7 @@ class StreamFold:
         if chunk.get("usage") is not None:
             self.usage = chunk["usage"]
         for field, value in chunk.items():
-            if field not in CHUNK_FIELDS and value is not None:
+            if field not in _CHUNK_FIELDS and value is not None:
                 self.extra[field] = value
         # This loop runs for each token of a reply. A chunk as its dialect has it passes each check below by the
         # class of its value alone; ``objects``, ``object_of`` and ``index_of`` say what the checks are for.
@@ -305,9 +309,12 @@ class StreamFold:
             if choice.__class__ is not dict and not isinstance(choice, Mapping):
                 continue
             index = choice.get("index", 0)
-            slot = self.choices.setdefault(
-                index if index.__class__ is int else index_of(choice),
-                {
+            if index.__class__ is not int:
+                index = index_of(choice)
+            # Not ``setdefault``: that would make the new choice below for every token, to drop it again.
+            slot = self.choices.get(index)
+            if slot is None:
+                slot = self.choices[index] = {
                     "role": None,
                     "content": [],
                     "tool_calls": {},
@@ -315,8 +322,7 @@ class StreamFold:
                     "finish_reason": None,
                     "fields": {},
                     "choice": {},
-                },
-            )
+                }
             delta = choice.get("delta")
             if delta.__class__ is not dict:
                 delta = object_of(delta)
@@ -327,12 +333,12 @@ class StreamFold:
             if isinstance(delta.get("reasoning_details"), list):
                 slot["reasoning_details"].add(delta["reasoning_details"])
             for field, value in delta.items():
-                if field in FOLDED_DELTA_FIELDS or value is None:
+                if field in _FOLDED_DELTA_FIELDS or value is None:
                     continue
                 if value != "" or field in slot["fields"]:
                     add_to_field(slot["fields"], field, value)
             for field, value in choice.items():
-                if field in CHOICE_FIELDS or value is None:
+                if field in _CHOICE_FIELDS or value is None:
                     continue
                 if field == "logprobs" and field not in slot["choice"]:
                     slot["choice"][field] = LogprobsSum()
@@ -342,10 +348,11 @@ class StreamFold:
                 if call.__class__ is not dict and not isinstance(call, Mapping):
                     continue
                 index = call.get("index", 0)
-                call_slot = slot["tool_calls"].setdefault(
-                    index if index.__class__ is int else index_of(call),
-                    {"id": None, "type": None, "name": [], "arguments": []},
-                )
+                if index.__class__ is not int:
+                    index = index_of(call)
+                call_slot = slot["tool_calls"].get(index)
+                if call_slot is None:
+                    call_slot = slot["tool_calls"][index] = {"id": None, "type": None, "name": [], "arguments": []}
                 if call.get("id"):
                     call_slot["id"] = call["id"]
                 if call.get("type"):
@@ -413,9 +420,12 @@ class StreamFold:
             self.blocks[index] = dict(event["content_block"])
         elif kind == "content_block_delta" and isinstance(event.get("delta"), dict):
             delta = event["delta"]
-            delta_type = delta.get("type")
-            block_type = BLOCK_TYPE_OF_DELTA.get(delta_type, "text") if isinstance(delta_type, str) else "text"
-            block = self.blocks.setdefault(index, {"type": block_type})
+            block = self.blocks.get(index)
+            if block is None:
+                # A delta for a block that no ``content_block_start`` opened: the delta's type says what it builds.
+                delta_type = delta.get("type")
+                block_type = BLOCK_TYPE_OF_DELTA.get(delta_type, "text") if isinstance(delta_type, str) else "text"
+                block = self.blocks[index] = {"type": block_type}
             for field, value in delta.items():
                 if field == "type" or value is None:
                     continue
