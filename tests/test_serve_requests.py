@@ -465,7 +465,20 @@ def test_an_expectation_is_answered_here_and_not_passed_on(proxy) -> None:
 def test_a_header_that_the_request_repeats_keeps_all_its_values(proxy) -> None:
     """Two lines of one name are one field with two values (RFC 9110, 5.3): the upstream gets both, not the last."""
     port, _ = proxy
-    extra = {"X-Beta": "one", "x-beta": "two", "Cookie": "a=1", "cookie": "b=2", "X-Once": "only"}
+    extra = {
+        "X-Beta": "one",
+        "x-beta": "two",
+        "X-BETA": "one",
+        "Cookie": "a=1",
+        "cookie": "b=2",
+        "X-Once": "only",
+        # A client that sets one type twice means one type: joined, it would be no type at all.
+        "Content-Type": "application/json",
+        "content-type": "application/json",
+        "X-Empty": "",
+        "x-empty": "then a value",
+        "X-Blank": "",
+    }
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         connection.putrequest("POST", "/v1/chat/completions")
@@ -477,6 +490,11 @@ def test_a_header_that_the_request_repeats_keeps_all_its_values(proxy) -> None:
         connection.close()
     headers = _Upstream.seen[-1][2]
     assert (headers["x-beta"], headers["cookie"], headers["x-once"]) == ("one, two", "a=1; b=2", "only")
+    assert (headers["content-type"], headers["x-empty"], headers["x-blank"]) == (
+        "application/json",
+        "then a value",
+        "",
+    )
 
 
 def test_a_header_that_the_request_names_in_another_case_is_not_added_again() -> None:
