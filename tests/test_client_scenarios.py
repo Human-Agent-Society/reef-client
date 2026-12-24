@@ -271,3 +271,14 @@ def test_a_recipe_without_a_report_type_passes_every_report_and_an_older_reef_sa
     fake.contract = {"scenario": "s"}
     with pytest.raises(RuntimeError, match="older than report checks"):
         client.check_report("s", {"score": 1})
+
+
+def test_an_integer_too_large_for_a_float_is_an_integer() -> None:
+    """The check answers for every JSON number, also one that no float holds: it raised ``OverflowError`` there."""
+    schema = {"type": "object", "properties": {"n": {"type": "integer"}, "x": {"type": "number"}}}
+    check_schema_value({"n": 10**400, "x": 10**400}, schema, "")
+    check_schema_value({"n": 2.0}, schema, "")
+    with pytest.raises(ReportCheckError, match="n must be an integer"):
+        check_schema_value({"n": 2.5}, schema, "")
+    with pytest.raises(ReportCheckError, match="n must be an integer"):
+        check_schema_value({"n": float("inf")}, schema, "")

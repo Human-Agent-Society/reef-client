@@ -85,5 +85,15 @@ def send(
 
 
 def json_answer(body: bytes) -> Any:
-    """The JSON value of an answer's ``body``; an empty body is an empty object."""
-    return json.loads(body) if body else {}
+    """The JSON value of an answer's ``body``; an empty body is an empty object.
+
+    ``ReefClientError`` with status 200 for a body that is not JSON: something else than Reef answered, such as a
+    proxy with a page of its own, and a caller that handles a refusal of Reef handles that too.
+    """
+    if not body:
+        return {}
+    try:
+        return json.loads(body)
+    except ValueError:  # not JSON, or not UTF-8
+        text = body[:200].decode(errors="replace")
+        raise ReefClientError(200, f"the answer is not JSON, so it is not Reef's: {text}", "text/plain") from None

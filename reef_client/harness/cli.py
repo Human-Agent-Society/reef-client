@@ -37,7 +37,10 @@ def ask(question: str, *, secret: bool = False) -> str:
     """The person's typed answer to ``question``; HarnessSyncError without a terminal to ask in."""
     if not sys.stdin.isatty():
         raise HarnessSyncError(f"{question} (no terminal to ask in: pass it as an option or a variable)")
-    return (getpass.getpass(f"{question} ") if secret else input(f"{question} ")).strip()
+    try:
+        return (getpass.getpass(f"{question} ") if secret else input(f"{question} ")).strip()
+    except EOFError:  # the person closed the input
+        raise HarnessSyncError(f"{question} got no answer") from None
 
 
 def choose_harness(rows: Sequence[Mapping[str, Any]]) -> str:
@@ -78,7 +81,14 @@ def connect(scenario: str | None, reef_url: str | None, directory: Path | None, 
         token = ask("Reef token:", secret=True) or None
         rows = ReefClient(reef_url, token=token).scenarios()
     scenario = scenario or choose_harness(rows)
-    install = HarnessInstall.create(directory or installs_root() / scenario, reef_url, scenario, token, harness_url)
+    directory = directory or installs_root() / scenario
+    # A new install writes the head over the files. What a session changed and no sync has sent would be lost.
+    if (directory / INSTALL_FILE).is_file() and (unsent := HarnessInstall.open(directory).changed()):
+        raise HarnessSyncError(
+            f"the install at {directory} holds changes that Reef does not have: {', '.join(unsent)}. Send them with "
+            "reef-client harness sync, or drop them with reef-client harness sync --discard, then connect again"
+        )
+    install = HarnessInstall.create(directory, reef_url, scenario, token, harness_url)
     manifest = install.connect()
     binary, pinned = manifest["run"]["binary"], manifest["run"].get("install")
     agent = find_agent(binary) or installed_agent(binary, pinned)
@@ -158,6 +168,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(install.disconnect(discard=arguments.discard))
     except HarnessSyncError as exc:
         raise SystemExit(f"reef-client harness: {exc}") from exc
+    except KeyboardInterrupt:
+        # Ctrl-C at a question or in a call to Reef: the status of a command that it stopped, and no traceback.
+        raise SystemExit(130) from None
     except (ReefClientError, OSError) as exc:
         # The send after a run reports to a file the next run prints: a line, not a traceback.
         raise SystemExit(f"reef-client harness: {failure_text(exc)}") from exc

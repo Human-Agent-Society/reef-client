@@ -44,7 +44,8 @@ def schema_type_matches(value: Any, type_name: str) -> bool:
     if type_name == "number":
         return True
     if type_name == "integer":
-        return float(value).is_integer()
+        # Not ``float(value)``: an integer too large for a float is an integer still.
+        return isinstance(value, int) or value.is_integer()
     raise ValueError(f"report_schema names the unknown type {type_name!r}")
 
 

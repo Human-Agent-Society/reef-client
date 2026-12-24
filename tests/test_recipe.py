@@ -573,3 +573,30 @@ def test_an_evaluation_sends_what_the_script_names_and_a_wait_ends_in_time(round
         reef.wait_evaluation("e", timeout_s=0.02, poll_s=0.01)
     with pytest.raises(TimeoutError, match="the training 't' is queued"):
         reef.wait("t", timeout_s=0.02, poll_s=0.01)
+
+
+def test_a_wait_ends_at_its_timeout_when_the_poll_is_longer(monkeypatch) -> None:
+    """A ``timeout_s`` of a tenth of a second with the default poll of five is a wait of a tenth, not of five, and
+    what is read at the deadline still counts."""
+    import time
+
+    from reef_client import recipe
+
+    class Value:
+        def __init__(self, state: str) -> None:
+            self.state = state
+            self.ended = state == "finished"
+
+    slept: list[float] = []
+    sleep = time.sleep
+    monkeypatch.setattr(recipe.time, "sleep", lambda seconds: (slept.append(seconds), sleep(seconds))[0])
+    reads = iter([Value("running"), Value("finished")])
+    assert recipe.wait_until_ended(lambda: next(reads), "the training 't'", 0.1, 5.0).state == "finished"
+    assert len(slept) == 1 and 0 < slept[0] <= 0.1
+    with pytest.raises(TimeoutError, match="the training 't' is running after 0.1 s"):
+        recipe.wait_until_ended(lambda: Value("running"), "the training 't'", 0.1, 5.0)
+    # Without a timeout each wait is the poll.
+    slept.clear()
+    reads = iter([Value("running"), Value("finished")])
+    recipe.wait_until_ended(lambda: next(reads), "x", None, 0.01)
+    assert slept == [0.01]

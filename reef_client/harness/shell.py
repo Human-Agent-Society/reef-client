@@ -32,6 +32,19 @@ def shell_profile() -> Path | None:
     return None
 
 
+def read_profile(profile: Path) -> str:
+    """The text of a startup file, with each byte that is not UTF-8 kept as it is for ``write_profile``: the file is
+    the person's, in whatever encoding their shell reads, and this client changes its own block alone."""
+    with profile.open(encoding="utf-8", errors="surrogateescape", newline="") as file:
+        return file.read()
+
+
+def write_profile(profile: Path, text: str) -> None:
+    """Write ``text``, which ``read_profile`` read, with its bytes and its line ends as they were."""
+    with profile.open("w", encoding="utf-8", errors="surrogateescape", newline="") as file:
+        file.write(text)
+
+
 def path_line(profile: Path) -> str:
     """The line of ``profile`` that puts ``commands_root()`` ahead on ``PATH``."""
     if profile.name == "config.fish":
@@ -68,11 +81,11 @@ def route_through_reef(binary: str, scenario: str, directory: Path) -> tuple[str
     command.chmod(0o755)
     profile = shell_profile()
     if profile is not None:
-        text = profile.read_text(encoding="utf-8") if profile.is_file() else ""
+        text = read_profile(profile) if profile.is_file() else ""
         if PROFILE_BLOCK[0] not in text:
             block = "\n".join([PROFILE_BLOCK[0], path_line(profile), PROFILE_BLOCK[1]])
             profile.parent.mkdir(parents=True, exist_ok=True)
-            profile.write_text(f"{text.rstrip()}\n\n{block}\n" if text.strip() else f"{block}\n", encoding="utf-8")
+            write_profile(profile, f"{text.rstrip()}\n\n{block}\n" if text.strip() else f"{block}\n")
     return previous, profile
 
 
@@ -87,11 +100,11 @@ def unroute(binary: str, scenario: str) -> bool:
         commands_root().rmdir()
         profile = shell_profile()
         if profile is not None and profile.is_file():
-            text = profile.read_text(encoding="utf-8")
+            text = read_profile(profile)
             start, end = text.find(PROFILE_BLOCK[0]), text.find(PROFILE_BLOCK[1])
             if 0 <= start < end:
                 kept = text[:start].rstrip("\n") + text[end + len(PROFILE_BLOCK[1]) :]
-                profile.write_text(kept.rstrip("\n") + "\n" if kept.strip() else "", encoding="utf-8")
+                write_profile(profile, kept.rstrip("\n") + "\n" if kept.strip() else "")
     return True
 
 
@@ -100,7 +113,9 @@ __all__ = [
     "PROFILE_BLOCK",
     "command_scenario",
     "path_line",
+    "read_profile",
     "route_through_reef",
     "shell_profile",
     "unroute",
+    "write_profile",
 ]

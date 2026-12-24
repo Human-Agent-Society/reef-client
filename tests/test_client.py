@@ -289,3 +289,32 @@ def test_the_opener_handles_what_the_standard_one_does_for_http_and_https():
             str(kinds).replace("SameOriginRedirects", "HTTPRedirectHandler").replace("HTTPSAtFirstUse", "HTTPSHandler")
         )
         assert named == str(expected), table
+
+
+def test_an_answer_that_is_not_json_is_a_refusal_and_a_wait_goes_on() -> None:
+    """A proxy in front of a Reef that is starting answers with a page of its own: the wait for Reef goes on, and
+    any other call raises what a caller of Reef already handles, not a ``ValueError`` of the JSON parser."""
+
+    class Portal(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = b"<html>Sign in to the network</html>"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Portal)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        client = ReefClient(f"http://127.0.0.1:{server.server_address[1]}")
+        with pytest.raises(ReefClientError, match="not JSON") as refused:
+            client.scenarios()
+        assert refused.value.status == 200 and "Sign in" in refused.value.message
+        with pytest.raises(TimeoutError, match="did not answer /healthz"):
+            client.wait_ready(timeout_s=0.2, interval_s=0.05)
+    finally:
+        server.shutdown()
+        server.server_close()
