@@ -7,11 +7,25 @@ from functools import partial
 import time
 import warnings
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from reef_client._http import OUTAGE_S, Patience, bearer, json_answer, merged_headers, quote, send, with_query
+from reef_client._http import (
+    OUTAGE_S,
+    Patience,
+    bearer,
+    json_answer,
+    merged_headers,
+    open_answer,
+    quote,
+    send,
+    with_query,
+)
 from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO
 from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
+
+if TYPE_CHECKING:
+    from reef_client.inference_stream import InferenceStream
+
 from reef_client.report_schema import (
     SCHEMA_TYPE_WORDS,
     check_schema_value,
@@ -281,6 +295,40 @@ class ReefClient:
         if not agent_record_id:
             raise ReefClientError(502, f"inference response is missing {RECEIPT_HEADER}")
         return body, agent_record_id
+
+    def inference_stream(
+        self,
+        scenario: str,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> InferenceStream:
+        """POST a model call on the route ``path`` as a stream, and return it once Reef has answered its head.
+
+        The call goes out with ``"stream": true`` whatever ``payload`` says of it. Iterate the stream for its
+        events; it then has the whole answer as ``completion`` and the receipt as ``agent_record_id``::
+
+            with reef.inference_stream(scenario, "/v1/chat/completions", payload) as stream:
+                for chunk in stream:
+                    ...
+            reef.report(scenario, {...}, references=[stream.agent_record_id])
+
+        A chat stream names its usage only when the payload asks for it (``stream_options``,
+        ``include_usage``). ``ReefClientError`` when Reef refuses the call, here, or when an event of the stream
+        says that it failed, in the iteration. ``reef_client.inference_stream.InferenceStream`` has the rest.
+        """
+        from reef_client.inference_stream import InferenceStream  # here, so a client that never streams loads no fold
+
+        sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
+        response, headers = open_answer(
+            "POST",
+            f"{self.service_url}{path}",
+            headers=merged_headers(sent, extra_headers),
+            body={**payload, "stream": True},
+            timeout_s=self.timeout_s,
+        )
+        return InferenceStream(response, headers)
 
     def report(
         self,
