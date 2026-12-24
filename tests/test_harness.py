@@ -511,9 +511,15 @@ def test_a_startup_file_that_is_not_utf8_keeps_its_bytes_and_its_line_ends(tmp_p
     own = b"export NAME=caf\xe9\r\nalias ll='ls -l'\r\n"
     profile.write_bytes(own)
     assert route_through_reef("claude", "s", tmp_path / "install") == (None, profile)
-    assert profile.read_bytes().startswith(own.rstrip()) and b"reef-client/bin" in profile.read_bytes()
+    assert profile.read_bytes().startswith(own) and b"reef-client/bin" in profile.read_bytes()
+    # What the person adds below the block later stays too.
+    profile.write_bytes(profile.read_bytes() + b"export LATER=1\r\n")
     assert unroute("claude", "s")
-    assert profile.read_bytes() == own.rstrip(b"\r\n") + b"\n"
+    assert profile.read_bytes() == own + b"export LATER=1\r\n"
+    # A file without a last line end gets one, and nothing else changes.
+    profile.write_bytes(b"export A=1")
+    route_through_reef("claude", "s", tmp_path / "install")
+    assert unroute("claude", "s") and profile.read_bytes() == b"export A=1\n"
 
 
 def test_connect_refuses_to_write_over_changes_that_reef_does_not_have(

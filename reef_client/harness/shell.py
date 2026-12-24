@@ -85,7 +85,10 @@ def route_through_reef(binary: str, scenario: str, directory: Path) -> tuple[str
         if PROFILE_BLOCK[0] not in text:
             block = "\n".join([PROFILE_BLOCK[0], path_line(profile), PROFILE_BLOCK[1]])
             profile.parent.mkdir(parents=True, exist_ok=True)
-            write_profile(profile, f"{text.rstrip()}\n\n{block}\n" if text.strip() else f"{block}\n")
+            # After the person's text as it is, a line end if it lacks one, and an empty line: ``unroute`` takes
+            # exactly this away again.
+            ahead = text + ("" if text.endswith("\n") else "\n") + "\n" if text.strip() else ""
+            write_profile(profile, f"{ahead}{block}\n")
     return previous, profile
 
 
@@ -103,8 +106,11 @@ def unroute(binary: str, scenario: str) -> bool:
             text = read_profile(profile)
             start, end = text.find(PROFILE_BLOCK[0]), text.find(PROFILE_BLOCK[1])
             if 0 <= start < end:
-                kept = text[:start].rstrip("\n") + text[end + len(PROFILE_BLOCK[1]) :]
-                write_profile(profile, kept.rstrip("\n") + "\n" if kept.strip() else "")
+                # The block, the empty line ahead of it and its own line end, and no other byte.
+                ahead, behind = text[:start], text[end + len(PROFILE_BLOCK[1]) :]
+                ahead = ahead[:-1] if ahead.endswith("\n\n") else ahead
+                behind = behind.removeprefix("\n")
+                write_profile(profile, ahead + behind if (ahead + behind).strip() else "")
     return True
 
 
