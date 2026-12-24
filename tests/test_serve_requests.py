@@ -272,3 +272,15 @@ def test_an_answer_has_one_server_and_one_date_header(proxy) -> None:
             assert (names.count("server"), names.count("date")) == (1, 1), path
         finally:
             connection.close()
+
+
+def test_a_control_request_with_a_body_that_nobody_reads_ends_its_connection(proxy) -> None:
+    port, _ = proxy
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        # ``GET /_captures`` takes no body. Its bytes would be the start of the next request on the connection.
+        raw.sendall(b"GET /_captures HTTP/1.1\r\nHost: x\r\nContent-Length: 18\r\n\r\nGET /_sessions HTT")
+        answer = b""
+        while chunk := raw.recv(65536):
+            answer += chunk
+    # One answer, then the sidecar closed the connection: the loop above ended.
+    assert answer.startswith(b"HTTP/1.1 200 ") and answer.count(b"HTTP/1.1 ") == 1

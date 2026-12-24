@@ -73,7 +73,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   `python -m reef_client.serve`),
   owning session stamping, trajectory capture, receipt collection, and SSE
   passthrough/synthesis so reef-oblivious agents need no SDK. The module's
-  own text lists its control endpoints (`reef-client serve --help`). Its
+  own text lists its control endpoints (`reef-client serve --help`). With
+  `--heartbeat SECONDS` a silent stream gets an SSE comment between its
+  events, so a proxy that closes an idle connection keeps it open. Its
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
   its own routes uses alone (`Relay`, `Exchange`), and its capture store is
   [`capture.py`](reef_client/capture.py).
