@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlsplit
 
+from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
 
 #: The headers of one connection, which a relay never passes on (RFC 9110, section 7.6.1), with the two that it
@@ -40,7 +41,7 @@ HOP_BY_HOP = frozenset(
 )
 _HOP_BY_HOP = HOP_BY_HOP  # the name before 0.20
 
-RECEIPT_HEADER = "x-reef-agent-record-id"
+RECEIPT_HEADER = RECEIPT
 #: The head of a Server-Sent Events response that the relay writes itself. ``X-Accel-Buffering`` asks an nginx
 #: between the relay and the agent to pass each event on as it arrives; other proxies ignore it.
 SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"))
@@ -61,6 +62,18 @@ def end_to_end_headers(headers: Iterable[tuple[str, str]]) -> list[tuple[str, st
         token.strip().lower() for name, value in pairs if name.lower() == "connection" for token in value.split(",")
     }
     return [(name, value) for name, value in pairs if name.lower() not in HOP_BY_HOP and name.lower() not in listed]
+
+
+class UnreadStream(SSEAccumulator):
+    """The accumulator of a stream that nobody will read: it follows where each event ends, which the relay needs
+    to place an error event or a heartbeat, and reads no JSON. Its ``completion`` stays None.
+
+    Reading and folding each event is most of what a relayed stream costs the relay, and a call that is not
+    captured pays it for nothing.
+    """
+
+    def read_frame(self, frame: bytes) -> None:
+        pass
 
 
 @dataclass
@@ -106,6 +119,10 @@ class Relay:
     ``HEARTBEAT``, again and again until the upstream writes: a proxy between the agent and the relay that closes an
     idle connection then keeps a stream open while an engine pauses. The comment goes out between two events only,
     never inside one, and never after the end of the body. Without ``heartbeat_s`` the relay writes none.
+
+    ``read_streams=False`` is for a caller that will not read the exchange of a streamed answer: the relay then
+    passes the stream on without reading its events, the ``response`` of the exchange is None, and its ``receipt`` is
+    the one of the response header alone. A buffered answer is read either way.
     """
 
     def __init__(
@@ -115,6 +132,7 @@ class Relay:
         timeout_s: float = 7200.0,
         early_sse_head: bool = True,
         heartbeat_s: float | None = None,
+        read_streams: bool = True,
     ):
         if heartbeat_s is not None and heartbeat_s <= 0:
             raise ValueError("heartbeat_s must be positive")
@@ -122,6 +140,7 @@ class Relay:
         self.timeout_s = timeout_s
         self.early_sse_head = early_sse_head
         self.heartbeat_s = heartbeat_s
+        self.read_streams = read_streams
         self.client_gone = False
         self.sse_head_sent = False
         # The heartbeat writes from a thread of its own. ``writing`` makes each write to the client whole, and
@@ -394,7 +413,7 @@ class Relay:
             self.send_head(response.status, end_to_end_headers(response.getheaders()))
             self.start_heartbeat()
 
-        accumulator = SSEAccumulator()
+        accumulator = SSEAccumulator() if self.read_streams else UnreadStream()
         failure = None
         while True:
             try:
@@ -425,5 +444,6 @@ __all__ = [
     "UPSTREAM_ERRORS",
     "Exchange",
     "Relay",
+    "UnreadStream",
     "end_to_end_headers",
 ]

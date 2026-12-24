@@ -36,7 +36,11 @@ def test_the_accumulator_adds_up_a_text_field_it_has_no_rule_for() -> None:
         chunk({"reasoning": None, "content": "answer"}),
     )
 
-    assert completion["choices"][0]["message"] == {"role": "assistant", "content": "answer", "reasoning": "think first"}
+    assert completion["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "answer",
+        "reasoning": "think first",
+    }
 
 
 def test_the_accumulator_keeps_the_last_value_of_another_field() -> None:
@@ -124,17 +128,31 @@ def test_a_messages_stream_gives_the_message_that_its_events_build() -> None:
     completion = accumulated_events(
         {
             "type": "message_start",
-            "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [],
-                        "stop_reason": None, "usage": {"input_tokens": 9, "output_tokens": 0}},
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 9, "output_tokens": 0},
+            },
         },
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
         {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "add ✓ "}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "them"}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
         {"type": "content_block_stop", "index": 0},
         {"type": "ping"},
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "add", "input": {}}},
-        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"a\": "}},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "add", "input": {}},
+        },
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"a": '}},
         {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "2}"}},
         {"type": "content_block_stop", "index": 1},
         {

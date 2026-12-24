@@ -222,7 +222,7 @@ def test_an_address_that_is_not_http_is_refused_before_any_call(tmp_path):
 
 
 def test_the_origin_of_an_address_is_its_scheme_host_and_port():
-    from reef_client._http import origin
+    from reef_client._redirects import origin
 
     assert origin("http://Reef.example/a") == origin("http://reef.example:80/b?c") == ("http", "reef.example", 80)
     assert origin("https://reef.example") == ("https", "reef.example", 443)

@@ -306,6 +306,35 @@ class ServeHandler(BaseHTTPRequestHandler):
 
     # -- the relay ---------------------------------------------------------------------------------------------------
 
+    def upstream_headers(self, session_id: str, body_json: dict[str, Any] | None) -> tuple[dict[str, str], str]:
+        """The headers of the forwarded request, and the session that they carry, empty when they carry none.
+
+        They are the request's own without those of its connection, then the session header when the call is one to
+        stamp, then the ``extra_headers`` that the request does not name, then the ``override_headers`` in place of
+        the request's. The upstream is asked for no compression unless an override says otherwise.
+        """
+        config = self.state.config
+        headers = dict(end_to_end_headers(self.headers.items()))
+        stamped = ""
+        if session_id and config.session_header and config.stamp_when(body_json, self.command):
+            headers.setdefault(config.session_header, session_id)
+            stamped = session_id
+        for name, value in config.extra_headers.items():
+            headers.setdefault(name, value)
+        # The relay reads the answer to capture it and to write it again as a stream, so the upstream must not
+        # compress it, unless the operator's ``override_headers`` say otherwise. The client's own Accept-Encoding asks
+        # for what http.client would pass on unread.
+        overridden = {name.lower() for name in config.override_headers}
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in overridden and name.lower() != "accept-encoding"
+        }
+        if "accept-encoding" not in overridden:
+            headers["Accept-Encoding"] = "identity"
+        headers.update(config.override_headers)
+        return headers, stamped
+
     def forward(self, path: str, query: str) -> None:
         """Forward the request on ``path`` to the upstream, stamped with its session, and capture a model call."""
         state, config = self.state, self.state.config
@@ -334,54 +363,38 @@ class ServeHandler(BaseHTTPRequestHandler):
             stripped = {key: value for key, value in body_json.items() if key not in ("stream", "stream_options")}
             forward_body = json.dumps(stripped).encode()
 
-        session_id = routed or state.declared()
-        headers = dict(end_to_end_headers(self.headers.items()))
-        stamped = ""
-        if session_id and config.session_header and config.stamp_when(body_json, self.command):
-            headers.setdefault(config.session_header, session_id)
-            stamped = session_id
-        for name, value in config.extra_headers.items():
-            headers.setdefault(name, value)
-        # The relay reads the answer to capture it and to write it again as a stream, so the upstream must not
-        # compress it, unless the operator's ``override_headers`` say otherwise. The client's own Accept-Encoding asks
-        # for what http.client would pass on unread.
-        overridden = {name.lower() for name in config.override_headers}
-        headers = {
-            name: value
-            for name, value in headers.items()
-            if name.lower() not in overridden and name.lower() != "accept-encoding"
-        }
-        if "accept-encoding" not in overridden:
-            headers["Accept-Encoding"] = "identity"
-        headers.update(config.override_headers)
+        headers, stamped = self.upstream_headers(routed or state.declared(), body_json)
         if forward_body is not None:
             headers["Content-Length"] = str(len(forward_body))
+
+        # A call is captured when its route is one to capture and its body is a JSON object.
+        captured = path in config.capture_paths and body_json is not None
 
         def capture(exchange: Exchange) -> None:
             # The capture is in the store before the agent has its whole answer: a harness that reads the
             # captures when its agent returns finds the last call.
-            if path in config.capture_paths and body_json is not None:
-                state.store.add(
-                    CapturedTurn(
-                        session_id=stamped,
-                        path=forward_path,
-                        status=exchange.status,
-                        request=body_json,
-                        response=exchange.response,
-                        receipt=exchange.receipt,
-                        client_stream=client_stream,
-                        duration_s=exchange.duration_s,
-                    )
+            state.store.add(
+                CapturedTurn(
+                    session_id=stamped,
+                    path=forward_path,
+                    status=exchange.status,
+                    request=body_json,
+                    response=exchange.response,
+                    receipt=exchange.receipt,
+                    client_stream=client_stream,
+                    duration_s=exchange.duration_s,
                 )
+            )
 
-        Relay(self, timeout_s=config.timeout_s, heartbeat_s=config.heartbeat_s).forward(
+        # A stream of a call that is not captured goes through unread: nothing would use what it adds up to.
+        Relay(self, timeout_s=config.timeout_s, heartbeat_s=config.heartbeat_s, read_streams=captured).forward(
             self.command,
             state.upstream_root + forward_path,
             forward_body,
             headers,
             client_stream=client_stream,
             include_usage=include_usage,
-            on_exchange=capture,
+            on_exchange=capture if captured else None,
         )
 
 

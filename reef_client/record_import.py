@@ -14,7 +14,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
+
+from reef_client.headers import SCENARIO
 
 #: Reef's record import routes refuse a larger request body (1 MiB before Reef PR #846).
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
@@ -103,6 +105,42 @@ def save_progress(path: Path, state: dict[str, object]) -> None:
     temporary.replace(path)
 
 
+def checked_destination(url: str) -> SplitResult:
+    """The parts of ``url``, a Reef base URL; ``ValueError`` for one that is not HTTP(S) or that holds credentials, a
+    query or a fragment."""
+    destination = urlsplit(url)
+    if destination.scheme not in ("http", "https") or not destination.hostname:
+        raise ValueError("url must be an HTTP(S) Reef base URL")
+    if destination.username or destination.password or destination.query or destination.fragment:
+        raise ValueError("url must not contain credentials, a query or a fragment; use REEF_TOKEN")
+    return destination
+
+
+def file_checksum(source: BinaryIO) -> str:
+    """The SHA-256 of ``source`` from its position to its end, read a megabyte at a time."""
+    digest = hashlib.sha256()
+    while chunk := source.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def saved_progress(progress_path: Path, identity: Mapping[str, object], size: int) -> tuple[int, int]:
+    """The byte offset and the record count that the checkpoint at ``progress_path`` holds, or zeros without one.
+
+    ``ValueError`` for a checkpoint of another file, destination or scenario than ``identity``, and for one whose
+    offset is outside the ``size`` of the source or whose count is negative.
+    """
+    if not progress_path.exists():
+        return 0, 0
+    state = json.loads(progress_path.read_text())
+    if not isinstance(state, dict) or any(state.get(key) != value for key, value in identity.items()):
+        raise ValueError("progress belongs to a different file, destination or scenario")
+    offset, count = state.get("offset"), state.get("count")
+    if type(offset) is not int or type(count) is not int or not 0 <= offset <= size or count < 0:
+        raise ValueError("invalid import progress")
+    return offset, count
+
+
 def import_records_file(
     source_path: Path,
     *,
@@ -122,11 +160,7 @@ def import_records_file(
     response. Concurrent use of the same checkpoint is rejected.
     """
     url = url.rstrip("/")
-    destination = urlsplit(url)
-    if destination.scheme not in ("http", "https") or not destination.hostname:
-        raise ValueError("url must be an HTTP(S) Reef base URL")
-    if destination.username or destination.password or destination.query or destination.fragment:
-        raise ValueError("url must not contain credentials, a query or a fragment; use REEF_TOKEN")
+    destination = checked_destination(url)
     scenario = scenario.strip()
     if not scenario:
         raise ValueError("scenario must not be empty")
@@ -149,38 +183,22 @@ def import_records_file(
         except BlockingIOError as exc:
             raise ValueError("another importer is using this progress file") from exc
         initial_stat = os.fstat(source.fileno())
-        digest = hashlib.sha256()
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-        checksum = digest.hexdigest()
-        identity = {
+        identity: dict[str, object] = {
             "version": 1,
-            "sha256": checksum,
+            "sha256": file_checksum(source),
             "url": url,
             "scenario": scenario,
             "size": initial_stat.st_size,
         }
-        offset = count = 0
-        if progress_path.exists():
-            state = json.loads(progress_path.read_text())
-            if not isinstance(state, dict) or any(state.get(key) != value for key, value in identity.items()):
-                raise ValueError("progress belongs to a different file, destination or scenario")
-            saved_offset, saved_count = state.get("offset"), state.get("count")
-            if (
-                type(saved_offset) is not int
-                or type(saved_count) is not int
-                or not 0 <= saved_offset <= initial_stat.st_size
-                or saved_count < 0
-            ):
-                raise ValueError("invalid import progress")
-            offset, count = saved_offset, saved_count
+        offset, count = saved_progress(progress_path, identity, initial_stat.st_size)
         source.seek(offset)
         save_progress(progress_path, {**identity, "offset": offset, "count": count})
-        headers = {"x-reef-scenario": scenario, "Content-Type": "application/json"}
+        headers = {SCENARIO: scenario, "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         connection_type = http.client.HTTPSConnection if destination.scheme == "https" else http.client.HTTPConnection
-        with closing(connection_type(destination.hostname, destination.port, timeout=60)) as connection:
+        # ``checked_destination`` refused an address without a host.
+        with closing(connection_type(destination.hostname or "", destination.port, timeout=60)) as connection:
             for body, end_offset, batch_count in record_batches(
                 source, batch_size=batch_size, max_bytes=max_batch_bytes
             ):

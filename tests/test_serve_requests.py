@@ -31,7 +31,7 @@ class _Upstream(BaseHTTPRequestHandler):
     def answer(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         _Upstream.seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
-        if self.path == "/v1/cut":
+        if self.path in ("/v1/cut", "/v1/cut-unread"):
             # A stream that ends inside an event and inside a chunk: the head, one whole event and the start of the
             # next in one chunk, then half of a chunk and a close.
             event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\ndata: {"id": "c1", "cho'
@@ -284,3 +284,33 @@ def test_a_control_request_with_a_body_that_nobody_reads_ends_its_connection(pro
             answer += chunk
     # One answer, then the sidecar closed the connection: the loop above ended.
     assert answer.startswith(b"HTTP/1.1 200 ") and answer.count(b"HTTP/1.1 ") == 1
+
+
+def test_a_stream_that_is_not_captured_goes_through_unread_and_still_ends_cleanly(proxy, monkeypatch) -> None:
+    from reef_client import stream_fold
+
+    port, store = proxy
+    folded: list[object] = []
+    add = stream_fold.StreamFold.add
+    monkeypatch.setattr(stream_fold.StreamFold, "add", lambda self, event: (folded.append(event), add(self, event))[1])
+    request = json.dumps({"messages": [], "stream": True}).encode()
+    # ``/v1/cut-unread`` is no captured route: the relay reads none of its events, and still knows where they end,
+    # so the error of the cut stream is an event of its own.
+    status, answer = call(port, "POST", "/v1/cut-unread", request)
+    events = list(stream_events([answer]))
+    assert status == 200 and [event.get("id") for event in events[:-1]] == ["c1"]
+    assert events[-1]["error"]["type"] == "reef_client_serve"
+    assert folded == [] and len(store) == 0
+    # The captured route reads its events as before.
+    call(port, "POST", "/v1/cut", request)
+    assert len(folded) == 1
+
+
+def test_a_relay_that_reads_no_streams_gives_an_exchange_without_a_response() -> None:
+    from reef_client.relay import UnreadStream
+
+    unread = UnreadStream()
+    unread.feed(b'data: {"id": "c1", "choices": []}\n\ndata: {"id"')
+    assert unread.completion is None and unread.agent_record_id is None
+    # It still follows the events: the bytes of the one that has not ended.
+    assert bytes(unread.decoder.buffer) == b'data: {"id"'

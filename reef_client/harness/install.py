@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from reef_client.client import ReefClient, ReefClientError
+from reef_client.headers import SCENARIO
 from reef_client.harness.agent import find_agent
 from reef_client.harness.files import digest, file_pattern, synced_files
 from reef_client.harness.layout import (
@@ -124,9 +125,7 @@ class HarnessInstall:
             {"form": "client", "service_url": self.record["reef_url"], "root": str(self.directory.resolve())}
         )
         try:
-            return self.harness_client.get(
-                f"/reef/harness?{query}", extra_headers={"x-reef-scenario": self.record["scenario"]}
-            )
+            return self.harness_client.get(f"/reef/harness?{query}", extra_headers={SCENARIO: self.record["scenario"]})
         except ReefClientError as exc:
             if exc.status == 404:
                 raise self.not_found(exc) from exc

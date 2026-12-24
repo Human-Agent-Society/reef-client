@@ -361,7 +361,9 @@ def task_directory(root: Path, name: str) -> Path:
 def contents(directory: Path) -> dict[str, tuple[bytes, bool] | None]:
     """The bytes and the executable flag of each file below ``directory``, and None for each directory."""
     return {
-        path.relative_to(directory).as_posix(): None if path.is_dir() else (path.read_bytes(), os.access(path, os.X_OK))
+        path.relative_to(directory).as_posix(): None
+        if path.is_dir()
+        else (path.read_bytes(), os.access(path, os.X_OK))
         for path in directory.rglob("*")
     }
 
@@ -479,7 +481,9 @@ def test_src_gets_the_address_and_the_key_of_the_served_model(rounds, monkeypatc
 
 def reads_of(fake: FakeRounds) -> list[str]:
     """The query of each read of the evaluation so far."""
-    return [path.partition("?")[2] for method, path, _ in fake.requests if method == "GET" and "/evaluations/e" in path]
+    return [
+        path.partition("?")[2] for method, path, _ in fake.requests if method == "GET" and "/evaluations/e" in path
+    ]
 
 
 def test_a_script_evaluates_waits_and_reads_every_task_once(rounds) -> None:

@@ -21,15 +21,21 @@ def chunk(delta: dict[str, object], **choice: object) -> dict[str, object]:
 def test_a_chat_stream_folds_its_tool_calls() -> None:
     response = fold_stream(
         [
-            chunk({"role": "assistant", "tool_calls": [{"index": 0, "id": "t1", "type": "function",
-                                                         "function": {"name": "add", "arguments": "{\"a\""}}]}),
+            chunk(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"index": 0, "id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a"'}}
+                    ],
+                }
+            ),
             chunk({"tool_calls": [{"index": 0, "function": {"arguments": ": 2}"}}]}, finish_reason="tool_calls"),
         ]
     )
 
     assert response is not None
     assert response["choices"][0]["message"]["tool_calls"] == [
-        {"id": "t1", "type": "function", "function": {"name": "add", "arguments": "{\"a\": 2}"}}
+        {"id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}
     ]
     assert response["choices"][0]["finish_reason"] == "tool_calls"
 
@@ -138,7 +144,10 @@ def test_a_long_reply_folds_in_time_of_its_length() -> None:
 def test_the_receipt_is_read_from_the_last_event_of_each_dialect() -> None:
     receipt = {"reef": {"agent_record_id": "r1"}}
     streams = {
-        "messages": [{"type": "message_start", "message": {"id": "m1", "content": []}}, {"type": "message_stop", **receipt}],
+        "messages": [
+            {"type": "message_start", "message": {"id": "m1", "content": []}},
+            {"type": "message_stop", **receipt},
+        ],
         "responses": [{"type": "response.completed", "response": {"id": "resp_1", "output": []}, **receipt}],
         "chat": [chunk({"content": "x"}), {"id": "c1", "choices": [], **receipt}],
     }
@@ -154,13 +163,21 @@ def test_tool_input_that_does_not_parse_stays_as_partial_json() -> None:
     response = fold_stream(
         [
             {"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": []}},
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "input": {}}},
-            {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"a\": "}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "tool_use", "id": "t1", "input": {}},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": '{"a": '},
+            },
         ]
     )
 
     assert response is not None
-    assert response["content"] == [{"type": "tool_use", "id": "t1", "partial_json": "{\"a\": "}]
+    assert response["content"] == [{"type": "tool_use", "id": "t1", "partial_json": '{"a": '}]
 
 
 def test_a_responses_stream_without_a_terminal_event_keeps_its_finished_items_and_text() -> None:
@@ -176,7 +193,10 @@ def test_a_responses_stream_without_a_terminal_event_keeps_its_finished_items_an
     assert response == {
         "id": "resp_1",
         "status": "in_progress",
-        "output": [item, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "partial"}]}],
+        "output": [
+            item,
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "partial"}]},
+        ],
     }
 
 
