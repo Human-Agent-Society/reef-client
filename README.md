@@ -78,7 +78,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
   passthrough/synthesis so reef-oblivious agents need no SDK. The module's
   own text lists its control endpoints (`reef-client serve --help`). With
   `--heartbeat SECONDS` a silent stream gets an SSE comment between its
-  events, so a proxy that closes an idle connection keeps it open. Its
+  events, so a proxy that closes an idle connection keeps it open. The
+  connection to the upstream is probed each minute while it is silent (TCP
+  keepalive), so a NAT or a load balancer does not forget it while the model
+  thinks, and each write to the agent leaves at once (`TCP_NODELAY`). Its
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
   its own routes uses alone (`Relay`, `Exchange`), and its capture store is
   [`capture.py`](reef_client/capture.py).

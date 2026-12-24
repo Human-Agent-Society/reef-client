@@ -8,18 +8,23 @@ answer as an ``Exchange``, without the sessions, the captures or the command lin
 from __future__ import annotations
 
 import contextlib
+import functools
 import http.client
 import json
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
+
+if TYPE_CHECKING:
+    import ssl
 
 #: The headers of one connection, which a relay never passes on (RFC 9110, section 7.6.1), with the two that it
 #: writes itself: ``Host`` and ``Content-Length``, which it computes for the body it sends.
@@ -74,6 +79,47 @@ class UnreadStream(SSEAccumulator):
 
     def read_frame(self, frame: bytes) -> None:
         pass
+
+
+#: The seconds without traffic before the first probe of an upstream connection, and between two probes.
+KEEP_ALIVE_S = 60
+#: The probes without an answer after which the connection counts as lost.
+KEEP_ALIVE_PROBES = 5
+
+
+def keep_alive(sock: socket.socket) -> None:
+    """Have the system probe the upstream connection while no byte moves on it.
+
+    A model can think for minutes before the first byte of its answer. What sits between the relay and the upstream,
+    a NAT or a load balancer, forgets a connection that is silent for that long, and the answer then never arrives:
+    the relay would wait its whole timeout, two hours by default, for it. A probe each minute keeps the connection
+    known, and an upstream that answers no probe is a connection error after some minutes. Where the system lacks
+    an option, the connection keeps the system's own timing.
+    """
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # macOS names the idle time TCP_KEEPALIVE.
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        for option, value in (
+            (idle, KEEP_ALIVE_S),
+            (getattr(socket, "TCP_KEEPINTVL", None), KEEP_ALIVE_S),
+            (getattr(socket, "TCP_KEEPCNT", None), KEEP_ALIVE_PROBES),
+        ):
+            if option is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+
+@functools.lru_cache(maxsize=1)
+def tls_context() -> ssl.SSLContext:
+    """The TLS settings of every https upstream connection, made at the first one: those that ``http.client`` makes
+    for a connection given none, which reads the certificates of the machine again for each call."""
+    import ssl  # here, so a Python built without it still relays to an http upstream
+
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    if context.post_handshake_auth is not None:
+        context.post_handshake_auth = True
+    return context
 
 
 @dataclass
@@ -321,8 +367,14 @@ class Relay:
         try:
             # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
             # answered with a redirect and an empty body, which the agent sees as an empty completion.
-            connect = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = connect(parsed.hostname or "", parsed.port, timeout=self.timeout_s)
+            if parsed.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    parsed.hostname or "", parsed.port, timeout=self.timeout_s, context=tls_context()
+                )
+            else:
+                conn = http.client.HTTPConnection(parsed.hostname or "", parsed.port, timeout=self.timeout_s)
+            conn.connect()
+            keep_alive(conn.sock)
             conn.request(method, target, body=body, headers=dict(headers))
             response = conn.getresponse()
         except Exception as exc:
@@ -438,6 +490,8 @@ class Relay:
 __all__ = [
     "HEARTBEAT",
     "HOP_BY_HOP",
+    "KEEP_ALIVE_PROBES",
+    "KEEP_ALIVE_S",
     "LAST_CHUNK",
     "RECEIPT_HEADER",
     "SSE_HEAD",
@@ -446,4 +500,6 @@ __all__ = [
     "Relay",
     "UnreadStream",
     "end_to_end_headers",
+    "keep_alive",
+    "tls_context",
 ]

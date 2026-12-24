@@ -34,11 +34,54 @@ class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+class HTTPSAtFirstUse(urllib.request.BaseHandler):
+    """The ``HTTPSHandler`` of ``urllib``, made at the first https request.
+
+    From Python 3.12 making one reads the certificates of the machine, some milliseconds that a process which only
+    calls a Reef over http, as on one machine, spends for nothing. A proxy over https for an http address comes
+    through here too.
+    """
+
+    def __init__(self) -> None:
+        self.handler: urllib.request.HTTPSHandler | None = None
+
+    def made(self) -> urllib.request.HTTPSHandler:
+        if self.handler is None:
+            if not hasattr(urllib.request, "HTTPSHandler"):  # a Python built without ssl
+                raise urllib.error.URLError("this Python has no ssl module, so it cannot call an https address")
+            handler = urllib.request.HTTPSHandler()
+            handler.add_parent(self.parent)
+            self.handler = handler
+        return self.handler
+
+    def https_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        return self.made().https_request(request)
+
+    def https_open(self, request: urllib.request.Request) -> Any:
+        return self.made().https_open(request)
+
+
 @functools.lru_cache(maxsize=1)
 def opener() -> urllib.request.OpenerDirector:
     """The opener of every call, made at the first one: it reads the proxy variables of the environment then, as
-    ``urllib.request.urlopen`` does."""
-    return urllib.request.build_opener(SameOriginRedirects())
+    ``urllib.request.urlopen`` does.
+
+    Its handlers are those of ``urllib.request.build_opener`` for http and https, with ``SameOriginRedirects`` for
+    the redirects and ``HTTPSAtFirstUse`` for https. Those of files, FTP and ``data:`` are left out: ``send``
+    refuses such an address.
+    """
+    director = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        SameOriginRedirects(),
+        urllib.request.HTTPErrorProcessor(),
+        HTTPSAtFirstUse(),
+    ):
+        director.add_handler(handler)
+    return director
 
 
 def origin(url: str) -> tuple[str, str | None, int | None]:

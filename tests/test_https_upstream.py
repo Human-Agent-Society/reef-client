@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import ssl
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -51,22 +52,29 @@ def _post(port: int) -> bytes:
 def test_an_https_upstream_opens_a_tls_connection(monkeypatch):
     """The connection class follows the upstream's scheme: https opens HTTPSConnection at the upstream's host."""
     opened: list[tuple[str, tuple]] = []
+    contexts: list[ssl.SSLContext | None] = []
 
     class _Recorder:
-        def __init__(self, host, port=None, timeout=None, **_kwargs):
+        def __init__(self, host, port=None, timeout=None, context=None):
             opened.append(("https", (host, port)))
+            contexts.append(context)
 
-        def request(self, *args, **kwargs):
+        def connect(self):
             raise OSError("no network in this test")
 
     monkeypatch.setattr(http.client, "HTTPSConnection", _Recorder)
     proxy = _serve("https://api.example.test")
     try:
         answer = _post(proxy.server_address[1])
+        again = _post(proxy.server_address[1])
     finally:
         proxy.shutdown()
-    assert opened == [("https", ("api.example.test", None))]
-    assert answer.startswith(b"HTTP/1.1 502")
+    assert opened == [("https", ("api.example.test", None))] * 2
+    assert answer.startswith(b"HTTP/1.1 502") and again.startswith(b"HTTP/1.1 502")
+    # One set of TLS settings for every call, which checks the upstream's certificate and its name: the certificates
+    # of the machine are read once, not for each call.
+    assert isinstance(contexts[0], ssl.SSLContext) and contexts[1] is contexts[0]
+    assert contexts[0].verify_mode is ssl.CERT_REQUIRED and contexts[0].check_hostname
 
 
 def test_an_http_upstream_keeps_a_plain_connection(monkeypatch):
@@ -76,7 +84,7 @@ def test_an_http_upstream_keeps_a_plain_connection(monkeypatch):
         def __init__(self, host, port=None, timeout=None, **_kwargs):
             opened.append("http")
 
-        def request(self, *args, **kwargs):
+        def connect(self):
             raise OSError("no network in this test")
 
     monkeypatch.setattr(http.client, "HTTPConnection", _Recorder)
