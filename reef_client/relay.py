@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
+from reef_client.upstream import REPLAYABLE, UpstreamPool
 
 if TYPE_CHECKING:
     import ssl
@@ -179,6 +180,13 @@ class Relay:
     counts as gone, for the time of ``forward``: a client that stops reading in the middle of a long answer, a stopped process for example,
     otherwise holds the relay, its thread and the upstream's answer for as long as its connection stays open, and
     the exchange never comes. Without it, a write waits for the client without limit.
+
+    With ``pool``, an ``UpstreamPool`` that the relays of one server share, the relay takes a connection that an
+    earlier call left open, and leaves its own there once the answer is read to its end: a call then costs no
+    handshake with the upstream. The upstream may have closed such a connection. A request that it did not take
+    whole goes out again on a new connection; one that it may have taken does so only when its method allows a
+    second request (``reef_client.upstream.REPLAYABLE``), and otherwise the call fails as for any upstream that
+    stops. Without ``pool``, each call has a connection of its own.
     """
 
     def __init__(
@@ -190,6 +198,7 @@ class Relay:
         heartbeat_s: float | None = None,
         read_streams: bool = True,
         send_timeout_s: float | None = None,
+        pool: UpstreamPool | None = None,
     ):
         if heartbeat_s is not None and heartbeat_s <= 0:
             raise ValueError("heartbeat_s must be positive")
@@ -201,6 +210,9 @@ class Relay:
         self.heartbeat_s = heartbeat_s
         self.read_streams = read_streams
         self.send_timeout_s = send_timeout_s
+        self.pool = pool
+        # The connection of the call at hand, until it is closed or left in the pool.
+        self.upstream_connection: http.client.HTTPConnection | None = None
         self.client_gone = False
         self.sse_head_sent = False
         # The heartbeat writes from a thread of its own. ``writing`` makes each write to the client whole, and
@@ -425,26 +437,8 @@ class Relay:
             self.begin_sse()
 
         started = time.monotonic()
-        conn: http.client.HTTPConnection | None = None
         try:
-            # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
-            # answered with a redirect and an empty body, which the agent sees as an empty completion.
-            if parsed.scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    parsed.hostname or "", parsed.port, timeout=self.timeout_s, context=tls_context()
-                )
-            else:
-                conn = http.client.HTTPConnection(parsed.hostname or "", parsed.port, timeout=self.timeout_s)
-            conn.connect()
-            keep_alive(conn.sock)
-            conn.request(method, target, body=body, headers=dict(headers))
-            response = conn.getresponse()
-            if response.status < 200:
-                # ``http.client`` reads past a 100 alone, and gives any other interim answer, such as 103 Early
-                # Hints, as the whole answer: the client would then wait for one that never comes.
-                raise http.client.HTTPException(
-                    f"the upstream answered {response.status}, an interim answer that the relay cannot read past"
-                )
+            conn, response = self.ask(parsed.scheme, parsed.hostname or "", parsed.port, method, target, body, headers)
         except Exception as exc:
             message = f"reef-client serve: {exc}"
             if self.sse_head_sent:
@@ -452,16 +446,101 @@ class Relay:
             else:
                 self.reply_error(502, message)
             self.body_ended.set()
-            if conn is not None:
-                conn.close()
             return Exchange(502, None, None, time.monotonic() - started, error=message)
 
+        self.upstream_connection = conn
         try:
             return self.relay(response, client_stream, include_usage, started, on_exchange)
         finally:
-            # Whatever ended the relay, an error of ``on_exchange`` too, the heartbeat ends with it.
+            # Whatever ended the relay, an error of ``on_exchange`` too, the heartbeat ends with it, and so does a
+            # connection that ``keep_upstream`` did not keep.
             self.body_ended.set()
+            if self.upstream_connection is not None:
+                self.upstream_connection.close()
+                self.upstream_connection = None
+
+    def keep_upstream(self, response: http.client.HTTPResponse) -> None:
+        """Leave the upstream connection in the pool once ``response`` is read to its end, unless the upstream
+        closes it. The relay does so before the client has the end of its answer, so the client's next call finds
+        the connection there."""
+        if (
+            self.pool is not None
+            and self.upstream_connection is not None
+            and response.isclosed()
+            and not response.will_close
+        ):
+            self.pool.give(self.upstream_connection)
+            self.upstream_connection = None
+
+    def connect(self, scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
+        """A new connection to the upstream, which the system probes while it is silent."""
+        # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
+        # answered with a redirect and an empty body, which the agent sees as an empty completion.
+        conn: http.client.HTTPConnection
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout_s, context=tls_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout_s)
+        try:
+            conn.connect()
+            keep_alive(conn.sock)
+        except BaseException:
             conn.close()
+            raise
+        return conn
+
+    def ask(
+        self,
+        scheme: str,
+        host: str,
+        port: int | None,
+        method: str,
+        target: str,
+        body: bytes | None,
+        headers: Mapping[str, str],
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        """Send the request and read the head of its answer: the connection, which the caller closes or gives to
+        the pool, and the response. A connection that fails here is closed."""
+        default = 443 if scheme == "https" else 80
+        kept = self.pool.take(scheme, host, port or default) if self.pool is not None else None
+        if kept is not None:
+            sent = False
+            try:
+                kept.sock.settimeout(self.timeout_s)
+                kept.request(method, target, body=body, headers=dict(headers))
+                sent = True
+                return kept, self.head_of(kept)
+            except ConnectionError:
+                # The upstream closed the connection while it waited. A request that did not go out whole has not
+                # arrived, so it goes out again; one that went out may have, and a relay does not repeat a call
+                # that may have been answered (RFC 9110, 9.2.2) unless its method says that it may.
+                kept.close()
+                if sent and method.upper() not in REPLAYABLE:
+                    raise ConnectionError(
+                        "the upstream closed the connection that the relay had kept open, and may have taken the "
+                        f"{method} before it did, so the relay did not send it again"
+                    ) from None
+            except BaseException:
+                kept.close()
+                raise
+        conn = self.connect(scheme, host, port)
+        try:
+            conn.request(method, target, body=body, headers=dict(headers))
+            return conn, self.head_of(conn)
+        except BaseException:
+            conn.close()
+            raise
+
+    @staticmethod
+    def head_of(conn: http.client.HTTPConnection) -> http.client.HTTPResponse:
+        response = conn.getresponse()
+        if response.status < 200:
+            # ``http.client`` reads past a 100 alone, and gives any other interim answer, such as 103 Early
+            # Hints, as the whole answer: the client would then wait for one that never comes.
+            raise http.client.HTTPException(
+                f"the upstream answered {response.status}, an interim answer that the relay cannot read past"
+            )
+        return response
 
     def relay(
         self,
@@ -485,6 +564,7 @@ class Relay:
                 # The client has the head and some events: the failure is one more event, as for a head sent early.
                 self.stream_error(failure)
                 return Exchange(502, accumulator.completion, receipt, duration_s, response_headers, error=failure)
+            self.keep_upstream(response)
             exchange = Exchange(response.status, accumulator.completion, receipt, duration_s, response_headers)
             if on_exchange is not None:
                 on_exchange(exchange)
@@ -500,6 +580,7 @@ class Relay:
             else:
                 self.reply_error(502, message)
             return Exchange(502, None, receipt, time.monotonic() - started, response_headers, error=message)
+        self.keep_upstream(response)
         completion: Any = None
         with contextlib.suppress(ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deep
             completion = json.loads(payload)
@@ -574,6 +655,7 @@ __all__ = [
     "Exchange",
     "Relay",
     "UnreadStream",
+    "UpstreamPool",
     "end_to_end_headers",
     "keep_alive",
     "tls_context",
