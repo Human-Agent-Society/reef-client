@@ -28,6 +28,11 @@ MAX_LABEL_CHARACTERS = 200
 LOCK_WAIT_SECONDS = 30.0
 
 
+def open_no_link(path: str, flags: int) -> int:
+    """Open ``path`` for ``open``, but raise ``OSError`` when it is a symbolic link."""
+    return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
 def append_verifier_call(
     request: Mapping[str, object],
     response: Mapping[str, object] | None,
@@ -50,12 +55,14 @@ def append_verifier_call(
 
     The line is ASCII, and Reef reads the same values back. Threads and processes of one host can append to one file:
     each holds a lock on the file while it writes its line. The result is False, and the file does not change, when the
-    line would make the file larger than ``MAX_CALLS_FILE_BYTES``.
+    line would make the file larger than ``MAX_CALLS_FILE_BYTES``. Reef keeps the first 2000 calls of a file; this
+    function does not count them.
 
     ``TypeError`` or ``ValueError``: a value is not as above, or JSON cannot hold a body, as with bytes, NaN, infinity,
-    a lone surrogate or lists that nest too deep. The file does not change. ``OSError``: the file cannot be written, its
-    file system has no locks, or another process held the lock for ``LOCK_WAIT_SECONDS`` (``TimeoutError``). The calls
-    are only for people to read, so catch these errors where the score must not depend on them.
+    a lone surrogate or lists that nest too deep. The file does not change. ``OSError``: the file cannot be written, it
+    is a symbolic link, which Reef does not read, its file system has no locks, or another process held the lock for
+    ``LOCK_WAIT_SECONDS`` (``TimeoutError``). The calls are only for people to read, so catch these errors where the
+    score must not depend on them.
     """
     if not isinstance(request, Mapping):
         raise TypeError("request must be a JSON object")
@@ -97,7 +104,7 @@ def append_verifier_call(
     file = Path(file)
     file.parent.mkdir(parents=True, exist_ok=True)
     # Without a buffer: a buffered file can write the rest of a failed line at its close, after the unlock.
-    with open(file, "ab+", buffering=0) as calls:
+    with open(file, "ab+", buffering=0, opener=open_no_link) as calls:
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
         while True:
             try:

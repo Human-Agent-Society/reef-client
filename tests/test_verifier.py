@@ -149,6 +149,16 @@ def test_a_part_of_a_line_does_not_damage_the_next_call(tmp_path):
     assert partial == b'{"request": {"mod' and json.loads(whole)["request"] == REQUEST
 
 
+def test_a_symbolic_link_which_reef_skips_is_refused(tmp_path):
+    target = tmp_path / "target"
+    target.write_bytes(b"")
+    file = tmp_path / "calls.jsonl"
+    file.symlink_to(target)
+    with pytest.raises(OSError):
+        append_verifier_call(REQUEST, None, started_at=1.0, duration_s=1.0, file=file)
+    assert target.read_bytes() == b""
+
+
 def test_a_file_at_the_limit_of_reef_does_not_grow(tmp_path, monkeypatch):
     file = tmp_path / "calls.jsonl"
     call = {"started_at": 1.0, "duration_s": 1.0, "file": file}
