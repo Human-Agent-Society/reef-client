@@ -135,6 +135,10 @@ for step in range(3):
   says whether the same request can pass later, and `request_id` finds the
   refusal in the Reef logs. `code` is `None` when the answer names none, and
   `retryable` and `request_id` are `None` for a model route and an older Reef.
+- The client follows a redirect only for a read (`GET`) to the same scheme,
+  host and port. Any other redirect raises `ReefClientError` with the address
+  that was named: the token never goes to another host, and a `POST` is never
+  sent again as a `GET`. Give the client the address that answers.
 - In a split deployment, the model calls (`inference*`) and
   `wait_for_inference` go to the inference service, and the other calls,
   `report` included, go to control: use one client for each.

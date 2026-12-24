@@ -107,8 +107,19 @@ class Relay:
         self.sse_head_sent = False
 
     def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
-        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one."""
-        self.client.send_response(status)
+        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one.
+
+        ``Server`` and ``Date`` are the upstream's when ``headers`` hold them, and this server's own otherwise: an
+        answer has one of each.
+        """
+        headers = list(headers)
+        given = {name.lower() for name, _ in headers}
+        self.client.log_request(status)
+        self.client.send_response_only(status)
+        if "server" not in given:
+            self.client.send_header("Server", self.client.version_string())
+        if "date" not in given:
+            self.client.send_header("Date", self.client.date_time_string())
         for name, value in headers:
             self.client.send_header(name, value)
         if length is None:
@@ -251,6 +262,9 @@ class Relay:
         started: float,
         on_exchange: Callable[[Exchange], None] | None,
     ) -> Exchange:
+        """Relay the upstream's ``response`` to the client and return the exchange: the second half of ``forward``,
+        which has sent the early SSE head when the client is to get one. ``client_stream`` decides nothing here,
+        since that head says it all; it stays for the callers that pass it."""
         response_headers = {key.lower(): value for key, value in response.getheaders()}
         receipt = response_headers.get(RECEIPT_HEADER)
 

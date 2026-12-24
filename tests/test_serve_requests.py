@@ -252,3 +252,23 @@ def test_a_stream_head_asks_a_proxy_in_between_not_to_hold_the_events(proxy) -> 
         assert response.read().rstrip().endswith(b"data: [DONE]")
     finally:
         connection.close()
+
+
+def test_an_answer_has_one_server_and_one_date_header(proxy) -> None:
+    port, _ = proxy
+    requests = (
+        ("POST", "/v1/chat/completions", b"{}"),
+        ("POST", "/v1/cut", b'{"stream": true}'),
+        ("GET", "/_captures", None),
+    )
+    for method, path, body in requests:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request(method, path, body=body)
+            response = connection.getresponse()
+            response.read()
+            names = [name.lower() for name, _ in response.getheaders()]
+            # A relayed answer keeps the upstream's two, and an answer of the sidecar itself has its own.
+            assert (names.count("server"), names.count("date")) == (1, 1), path
+        finally:
+            connection.close()
