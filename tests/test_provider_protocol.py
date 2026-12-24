@@ -100,6 +100,24 @@ def test_the_citations_of_a_block_add_up_in_a_list_of_the_fold() -> None:
         assert [citation["cited_text"] for citation in response["content"][0]["citations"]] == ["a", "b", "c"]
 
 
+def test_a_read_in_the_middle_of_a_tool_input_does_not_cut_it() -> None:
+    def input_delta(text: str) -> dict[str, object]:
+        return {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": text}}
+
+    tool = {"type": "tool_use", "id": "t1", "name": "read"}
+    fold = StreamFold()
+    fold.add({"type": "content_block_start", "index": 0, "content_block": {**tool, "input": {}}})
+    fold.add(input_delta('{"path":'))
+    early = fold.response
+    fold.add(input_delta(' "a"}'))
+    whole = fold.response
+    fold.add({"type": "content_block_stop", "index": 0})
+
+    assert early is not None and early["content"] == [{**tool, "partial_json": '{"path":'}]
+    assert whole is not None and whole["content"] == [{**tool, "input": {"path": "a"}}]
+    assert fold.response == whole
+
+
 def test_a_long_reply_folds_in_time_of_its_length() -> None:
     chunk_count = 60_000
     events = [token_chunk(token_id) for token_id in range(chunk_count)]

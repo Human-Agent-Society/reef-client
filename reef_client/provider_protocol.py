@@ -616,19 +616,25 @@ class StreamFold:
             self.finish_tool_input(index)
 
     def finish_tool_input(self, index: int) -> None:
-        """Set the ``input`` of tool block ``index`` from its ``input_json_delta`` text.
+        """Set the ``input`` of tool block ``index`` from its ``input_json_delta`` text (:meth:`with_tool_input`)."""
+        self.blocks[index] = self.with_tool_input(self.blocks[index], self.partial_json.pop(index))
+
+    @staticmethod
+    def with_tool_input(block: Mapping[str, Any], parts: Sequence[str]) -> dict[str, Any]:
+        """A copy of the tool block ``block`` with the ``input`` that the ``input_json_delta`` texts ``parts`` hold.
 
         Text that does not parse, such as the arguments of an interrupted
         stream, stays as the block's ``partial_json``, and the block loses the
         empty ``input`` placeholder of its ``content_block_start``.
         """
-        text = "".join(self.partial_json.pop(index))
-        block = self.blocks.setdefault(index, {"type": "tool_use"})
+        text = "".join(parts)
+        block = dict(block)
         try:
             block["input"] = json.loads(text) if text else {}
         except json.JSONDecodeError:
             block.pop("input", None)
             block["partial_json"] = text
+        return block
 
     @property
     def response(self) -> dict[str, Any] | None:
@@ -650,10 +656,12 @@ class StreamFold:
             base = self.last_response if self.last_response is not None else {"object": "response"}
             return {**base, "status": base.get("status", "incomplete"), "output": items}
         if self.message is not None or self.blocks:
-            for index in list(self.partial_json):
-                self.finish_tool_input(index)
+            # The text of an unfinished tool block stays in the fold, so that a read does not cut its input in two.
+            blocks = dict(self.blocks)
+            for index, parts in self.partial_json.items():
+                blocks[index] = self.with_tool_input(blocks[index], parts)
             message = self.message if self.message is not None else {"type": "message", "role": "assistant"}
-            return {**message, "content": [summed_fields(self.blocks[index]) for index in sorted(self.blocks)]}
+            return {**message, "content": [summed_fields(blocks[index]) for index in sorted(blocks)]}
         if not self.choices and self.usage is None:
             return self.error
         choices = []

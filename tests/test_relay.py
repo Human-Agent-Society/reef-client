@@ -107,6 +107,15 @@ def post(port: int, path: str, payload: dict) -> tuple[int, str, bytes]:
         return error.code, error.headers.get("Content-Type", ""), error.read()
 
 
+def exchange(count: int) -> Exchange:
+    """The exchange ``count`` of the gateway, which appends it only after the client has its answer."""
+    deadline = time.monotonic() + 10
+    while len(Gateway.exchanges) < count and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(Gateway.exchanges) == count
+    return Gateway.exchanges[-1]
+
+
 def test_a_server_forwards_with_its_own_route_headers_and_upstream_path():
     upstream = serve(Upstream)
     Upstream.seen.clear()
@@ -124,7 +133,7 @@ def test_a_server_forwards_with_its_own_route_headers_and_upstream_path():
             "Bearer provider-key",
             "bound",
         )
-        buffered = Gateway.exchanges[-1]
+        buffered = exchange(1)
         assert (buffered.status, buffered.response, buffered.error) == (200, COMPLETION, None)
         assert json.loads(buffered.body) == COMPLETION
 
@@ -132,7 +141,7 @@ def test_a_server_forwards_with_its_own_route_headers_and_upstream_path():
         status, content_type, body = post(port, "/agent/v1/chat/completions", {"messages": [], "stream": True})
         assert (status, content_type) == (200, "text/event-stream")
         assert b'"content": "hel"' in body and body.rstrip().endswith(b"data: [DONE]")
-        streamed = Gateway.exchanges[-1]
+        streamed = exchange(2)
         assert streamed.response["choices"][0]["message"]["content"] == "hello"
         assert streamed.response["choices"][0]["finish_reason"] == "stop"
         assert streamed.body == b""
@@ -140,7 +149,7 @@ def test_a_server_forwards_with_its_own_route_headers_and_upstream_path():
         # Without the early SSE head, a client that asked for a stream gets the upstream's own refusal.
         status, _, body = post(port, "/agent/v1/chat/completions", {"model": "busy", "stream": True})
         assert (status, json.loads(body)) == (429, {"error": {"message": "slow down"}})
-        assert Gateway.exchanges[-1].status == 429
+        assert exchange(3).status == 429
 
         assert post(port, "/agent/other", {})[0] == 404
         assert len(Gateway.exchanges) == 3
@@ -158,9 +167,9 @@ def test_an_upstream_that_does_not_answer_is_a_502_exchange_with_its_error():
     try:
         status, _, body = post(gateway.server_address[1], "/agent/v1/chat/completions", {"messages": []})
         assert status == 502 and "reef-client serve" in json.loads(body)["error"]["message"]
-        exchange = Gateway.exchanges[-1]
-        assert (exchange.status, exchange.response) == (502, None)
-        assert exchange.error is not None
+        refused = exchange(1)
+        assert (refused.status, refused.response) == (502, None)
+        assert refused.error is not None
     finally:
         gateway.shutdown()
 
