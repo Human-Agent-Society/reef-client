@@ -94,6 +94,6 @@ def json_answer(body: bytes) -> Any:
         return {}
     try:
         return json.loads(body)
-    except ValueError:  # not JSON, or not UTF-8
+    except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deep
         text = body[:200].decode(errors="replace")
         raise ReefClientError(200, f"the answer is not JSON, so it is not Reef's: {text}", "text/plain") from None

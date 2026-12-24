@@ -14,6 +14,10 @@ from typing import Any
 
 #: The data of the event that ends a Chat Completions stream.
 SSE_DONE = "[DONE]"
+#: What ``json.loads`` raises for text that it does not read: text that is no JSON, and JSON nested deeper than
+#: the reader goes, which is a ``RecursionError`` and no ``ValueError``. A reader of what another process sent
+#: catches both, so that such text costs its own content and nothing else.
+NOT_JSON = (ValueError, RecursionError)
 
 
 class SSEFrameDecoder:
@@ -157,7 +161,7 @@ def frame_payloads(frame: bytes) -> list[str]:
         return [data]
     try:
         json.loads(data)
-    except json.JSONDecodeError:
+    except NOT_JSON:
         return data.split("\n")
     return [data]
 
@@ -199,7 +203,7 @@ def frame_values(frame: bytes) -> Iterator[dict[str, Any] | str]:
             continue
         try:
             value = json.loads(payload)
-        except json.JSONDecodeError:
+        except NOT_JSON:
             continue
         if isinstance(value, dict):
             yield value
@@ -215,12 +219,13 @@ def response_events(body: str) -> list[dict[str, Any]]:
     if body.lstrip().startswith("{"):
         try:
             return [json.loads(body)]
-        except json.JSONDecodeError:
+        except NOT_JSON:
             return []
     return list(stream_events([body.encode()]))
 
 
 __all__ = [
+    "NOT_JSON",
     "SSE_DONE",
     "SSEFrameDecoder",
     "frame_data",

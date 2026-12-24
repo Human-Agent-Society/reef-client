@@ -36,7 +36,7 @@ def record_batches(source: BinaryIO, *, batch_size: int, max_bytes: int) -> Iter
             continue
         try:
             record = json.loads(line)
-        except (ValueError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:  # not JSON, not UTF-8, or nested too deep
             raise ValueError(f"invalid JSONL record at byte {end_offset}") from exc
         if not isinstance(record, dict):
             raise ValueError(f"JSONL record at byte {end_offset} must be an object")

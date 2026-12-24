@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -718,11 +719,17 @@ class Reef:
         ``decision.json`` (``activate``, ``reason`` and ``feedback``) into Harbor's verifier logs.
 
         ``activate`` is the candidate that serves, which ``src`` must have proposed, or None to keep the serving
-        artifact. ``feedback`` is the only part that ``src`` of a later round sees.
+        artifact. ``feedback`` is the only part that ``src`` of a later round sees. ``ValueError``, and no file, for
+        a ``reward`` or a metric that is NaN or infinite.
         """
+        numbers = {"reward": float(reward), **{name: float(value) for name, value in (metrics or {}).items()}}
+        for name, number in numbers.items():
+            if not math.isfinite(number):
+                # Written, it would be ``NaN`` or ``Infinity``, which is no JSON: the reader of the file decides
+                # what that is. The script that computed it says so here.
+                raise ValueError(f"{name} must be a finite number, not {number}")
         directory = Path(logs_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        numbers = {"reward": float(reward), **{name: float(value) for name, value in (metrics or {}).items()}}
         (directory / "reward.json").write_text(json.dumps(numbers), encoding="utf-8")
         decision = {"activate": activate, "reason": reason, "feedback": dict(feedback or {})}
         (directory / "decision.json").write_text(json.dumps(decision), encoding="utf-8")

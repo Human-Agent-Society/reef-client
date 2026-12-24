@@ -600,3 +600,15 @@ def test_a_wait_ends_at_its_timeout_when_the_poll_is_longer(monkeypatch) -> None
     reads = iter([Value("running"), Value("finished")])
     recipe.wait_until_ended(lambda: next(reads), "x", None, 0.01)
     assert slept == [0.01]
+
+
+@pytest.mark.parametrize(
+    ("reward", "metrics", "named"),
+    [(float("nan"), {}, "reward"), (0.5, {"serving": float("inf")}, "serving")],
+)
+def test_a_decision_with_a_number_that_is_no_number_writes_no_file(rounds, tmp_path: Path, reward, metrics, named):
+    """``NaN`` in ``reward.json`` is no JSON, and what its reader makes of it is not the script's to know."""
+    _, reef = rounds
+    with pytest.raises(ValueError, match=f"{named} must be a finite number"):
+        reef.decide(activate=None, reason="r", reward=reward, metrics=metrics, logs_dir=tmp_path / "verifier")
+    assert not (tmp_path / "verifier").exists()

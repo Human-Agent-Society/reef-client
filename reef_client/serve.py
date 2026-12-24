@@ -344,7 +344,7 @@ class ServeHandler(BaseHTTPRequestHandler):
         body."""
         try:
             body = json.loads(self.read_body() or b"{}")
-        except ValueError as exc:  # not JSON, or not UTF-8
+        except (ValueError, RecursionError) as exc:  # not JSON, not UTF-8, or nested too deep
             raise RequestRefusedError(400, "the body must be a JSON object") from exc
         if not isinstance(body, dict):
             raise RequestRefusedError(400, "the body must be a JSON object")
@@ -447,7 +447,8 @@ class ServeHandler(BaseHTTPRequestHandler):
         raw = self.read_body()
         body_json: dict[str, Any] | None = None
         if raw:
-            with contextlib.suppress(ValueError):  # not JSON, or not UTF-8: forwarded as it is
+            # Not JSON, not UTF-8, or nested deeper than the reader goes: forwarded as it is.
+            with contextlib.suppress(ValueError, RecursionError):
                 decoded = json.loads(raw)
                 body_json = decoded if isinstance(decoded, dict) else None
 
