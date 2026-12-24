@@ -148,6 +148,13 @@ for step in range(3):
   that training made and that activated an artifact, so the scenario serves
   a new version. `operation=None` and `require_activated=False` widen the
   match. It raises `TimeoutError` after `timeout_s`.
+- A wait sits out a Reef that restarts. Once one read was answered,
+  `wait_for_commit`, `wait_for_inference` and the `wait` and
+  `wait_evaluation` of a recipe script read on through a connection that
+  fails and through an answer of 408, 429, 500, 502, 503 or 504, and raise
+  that failure only when the reads have failed for `outage_s` seconds in a
+  row (600 by default; `outage_s=0` raises the first). A failure that will
+  not pass, such as 404, and a failure of the first read end the wait at once.
 - `report(..., check=True)` checks the body against the scenario's
   `report_schema` (`contract(scenario)`) before it sends it, and raises
   `ReportCheckError` (HTTP status 400) that names the field, such as
