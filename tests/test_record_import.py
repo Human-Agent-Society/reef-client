@@ -26,19 +26,12 @@ def imported(record_id, payload=None):
 
 
 def write_records(path, count):
-    path.write_bytes(
-        b"".join(
-            json.dumps(imported(str(index))).encode() + b"\n" for index in range(count)
-        )
-    )
+    path.write_bytes(b"".join(json.dumps(imported(str(index))).encode() + b"\n" for index in range(count)))
 
 
 def test_batches_bound_bytes_count_and_preserve_resume_offsets():
     rows = [
-        json.dumps(
-            imported(str(index), {"text": "汉字" * index}), ensure_ascii=False
-        ).encode()
-        for index in range(8)
+        json.dumps(imported(str(index), {"text": "汉字" * index}), ensure_ascii=False).encode() for index in range(8)
     ]
     data = b"\n\n".join(rows) + b"\n"
     source = io.BytesIO(data)
@@ -49,11 +42,7 @@ def test_batches_bound_bytes_count_and_preserve_resume_offsets():
     source.seek(first_offset)
     resumed = list(record_batches(source, batch_size=3, max_bytes=400))
     assert resumed == batches[1:]
-    ids = [
-        item["agent_record_id"]
-        for body, _, _ in batches
-        for item in json.loads(body)["records"]
-    ]
+    ids = [item["agent_record_id"] for body, _, _ in batches for item in json.loads(body)["records"]]
     assert ids == [str(index) for index in range(8)]
     with pytest.raises(ValueError, match="exceeds"):
         list(record_batches(io.BytesIO(b"x" * 401), batch_size=3, max_bytes=400))

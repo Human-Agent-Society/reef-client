@@ -30,7 +30,7 @@ jobs:
       - name: Lint
         run: |
           .venv/bin/ruff check .
-          .venv/bin/ruff format --check reef_client
+          .venv/bin/ruff format --check .
       - name: Types
         run: .venv/bin/mypy
 

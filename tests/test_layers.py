@@ -19,16 +19,18 @@ PACKAGE = Path(reef_client.__file__).parent
 ALLOWED = {
     "__init__": {"client", "skill"},
     "__main__": {"harness", "record_import", "serve"},
-    "_http": {"errors"},
+    "_http": {"_redirects", "errors"},
     "report_schema": {"errors"},
-    "client": {"_http", "errors", "report_schema"},
-    "skill": {"_http"},
+    # ``_http`` loads ``_redirects``, and ``urllib.request`` with it, at the first call that is sent.
+    "client": {"_http", "errors", "headers", "report_schema"},
+    "skill": {"_http", "headers"},
     "recipe": {"_http", "errors", "task_archive"},
     # The wire format: frames, then the fold; ``provider_protocol`` gives the names of both.
     "provider_protocol": {"sse_frames", "stream_fold"},
     "sse": {"sse_frames", "stream_fold"},
     # Serve mode: the relay and the capture store stand alone, and only ``serve`` knows both.
-    "relay": {"sse"},
+    "record_import": {"headers"},
+    "relay": {"headers", "sse"},
     "serve": {"capture", "relay"},
     # The harness command: each module of the package, lowest first.
     "harness.__init__": {
@@ -41,7 +43,7 @@ ALLOWED = {
     },
     "harness.agent": {"harness.layout"},
     "harness.shell": {"harness.layout"},
-    "harness.install": {"client", "harness.agent", "harness.files", "harness.layout", "harness.shell"},
+    "harness.install": {"client", "headers", "harness.agent", "harness.files", "harness.layout", "harness.shell"},
     "harness.cli": {"client", "harness.agent", "harness.install", "harness.layout", "harness.shell"},
 }
 
@@ -131,3 +133,22 @@ def test_the_package_declares_no_requirement_of_any_kind() -> None:
     project = tomllib.loads((PACKAGE.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["dependencies"] == []
     assert "optional-dependencies" not in project
+
+
+def test_importing_the_package_loads_no_network_module() -> None:
+    """``urllib.request`` brings in ``http.client``, ``email`` and ``ssl``, which doubles the import of the package.
+    A caller that sends nothing, such as a verifier or a reader of the wire format, never pays for them: the modules
+    load at the first call that is sent. A fresh interpreter, since this one has them loaded already."""
+    import subprocess
+    import sys
+
+    quiet = "reef_client, reef_client.verifier, reef_client.provider_protocol, reef_client.sse, reef_client.capture"
+    program = (
+        f"import sys, {quiet}, reef_client.recipe, reef_client.skill\n"
+        "heavy = ('urllib.request', 'http.client', 'ssl', 'email.parser', 'http.server', 'subprocess')\n"
+        "print(sorted(name for name in heavy if name in sys.modules))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], capture_output=True, text=True, check=True, cwd=PACKAGE.parent
+    )
+    assert done.stdout.strip() == "[]"

@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef_client._http import bearer, json_answer, merged_headers, quote, send, with_query
+from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO
 from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
 from reef_client.report_schema import (
     SCHEMA_TYPE_WORDS,
@@ -16,7 +17,7 @@ from reef_client.report_schema import (
 )
 
 #: The header of an inference answer that names its record, the receipt that a report references.
-RECEIPT_HEADER = "x-reef-agent-record-id"
+RECEIPT_HEADER = RECEIPT
 
 
 def scenario_path(scenario: str, below: str = "") -> str:
@@ -340,15 +341,15 @@ class ReefClient:
         Explicit arguments own the protocol headers; ``extra_headers`` only fill in what the arguments do not
         cover, so a caller resolves a scenario or recipe override before the call.
         """
-        headers = {"Content-Type": "application/json", "x-reef-scenario": scenario, **bearer(self.token)}
+        sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
         if recipe:
-            headers["x-reef-recipe"] = recipe
+            sent[RECIPE] = recipe
         if artifact_version:
-            headers["x-reef-artifact-version"] = artifact_version
+            sent[ARTIFACT_VERSION] = artifact_version
         body, response_headers = send(
             "POST",
             f"{self.service_url}{path}",
-            headers=merged_headers(headers, extra_headers),
+            headers=merged_headers(sent, extra_headers),
             body=payload,
             timeout_s=self.timeout_s,
         )

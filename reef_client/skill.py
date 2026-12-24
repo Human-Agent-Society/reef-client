@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from reef_client._http import bearer, json_answer, send
+from reef_client.headers import SCENARIO
 
 SKILL_PATH = "skills/SKILL.md"
 
@@ -25,7 +26,7 @@ def fetch_skill(url: str, scenario: str, token: str | None = None, *, timeout_s:
     ``url`` is the address of the harness routes: the harness service in a split deployment, else Reef. A refusal
     raises ``ReefClientError``, as every other call of this package does.
     """
-    headers = {"x-reef-scenario": scenario, **bearer(token)}
+    headers = {SCENARIO: scenario, **bearer(token)}
     manifest = json_answer(send("GET", f"{url.rstrip('/')}/reef/harness", headers=headers, timeout_s=timeout_s)[0])
     text = manifest.get("files", {}).get(SKILL_PATH)
     if text is None:

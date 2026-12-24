@@ -18,6 +18,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   report against the scenario's `report_schema` in
   [`report_schema.py`](reef_client/report_schema.py), and the one HTTP call
   that every client module sends in [`_http.py`](reef_client/_http.py).
+  [`headers.py`](reef_client/headers.py) names Reef's own headers once.
+  Importing the package loads no network module: `urllib.request` comes in
+  with the first call that is sent.
 - [`harness/`](reef_client/harness) syncs an agent's harness with Reef
   (`reef-client harness connect|run|sync|status|disconnect`): it runs the
   agent with the artifact Reef serves as a layer over the person's own
@@ -95,7 +98,7 @@ For development:
 ```bash
 git clone https://github.com/Human-Agent-Society/reef-client && cd reef-client
 uv pip install -e . --group dev  # or pip 25.1 or later: pip install -e . --group dev
-ruff check . && ruff format --check reef_client && mypy && pytest
+ruff check . && ruff format --check . && mypy && pytest
 ```
 
 The lint rules are those of Reef, which reads this repository as a submodule.
