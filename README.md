@@ -98,7 +98,11 @@ import package is the inner [`reef_client/`](reef_client) directory:
   forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
   its own routes uses alone (`Relay`, `Exchange`, and an `UpstreamPool` that
   its relays share to keep upstream connections), and its capture store is
-  [`capture.py`](reef_client/capture.py).
+  [`capture.py`](reef_client/capture.py). The store keeps the last 10,000
+  calls; with `--capture-bytes BYTES` it also keeps no more than that many
+  bytes of requests and responses, since an agent sends its whole
+  conversation with every call. `GET /_captures` names the calls that a
+  bound removed as `dropped`.
 
 The client and skill helpers are re-exported at the package root:
 `from reef_client import ReefClient, fetch_skill, sync_skill`. Import the

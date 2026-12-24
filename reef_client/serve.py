@@ -41,7 +41,9 @@ Control endpoints (never forwarded):
                                      path and never share state
     GET    /_sessions                list addressable session ids
     DELETE /_sessions/{id}           close a session
-    GET    /_captures                snapshot captured turns as JSON
+    GET    /_captures                snapshot captured turns as JSON, with
+                                     ``dropped``, the turns that the store's
+                                     bounds removed (``--capture-bytes``)
     GET    /_sessions/{id}/captures  snapshot one session's turns
     DELETE /_captures                clear the capture store
 
@@ -162,6 +164,9 @@ class ServeConfig:
     # The routes whose calls are captured, matched without the query: ``/v1/messages?beta=true`` is ``/v1/messages``.
     capture_paths: tuple[str, ...] = ("/v1/chat/completions",)
     capture_limit: int = 10000
+    # The bytes of requests and responses that the capture store keeps, oldest dropped first
+    # (``CaptureStore``, ``max_bytes``); None bounds the store by ``capture_limit`` alone.
+    capture_bytes: int | None = None
     timeout_s: float = 7200.0
     # Seconds of silence after which a stream gets a comment (``reef_client.relay.HEARTBEAT``), so a proxy between
     # the agent and the sidecar that closes an idle connection keeps a stream open while the engine pauses. None
@@ -182,6 +187,8 @@ class ServeConfig:
             raise ValueError("heartbeat_s must be positive")
         if self.send_timeout_s is not None and self.send_timeout_s <= 0:
             raise ValueError("send_timeout_s must be positive")
+        if self.capture_bytes is not None and self.capture_bytes <= 0:
+            raise ValueError("capture_bytes must be positive")
         if self.upstream_idle_s is not None and self.upstream_idle_s <= 0:
             raise ValueError("upstream_idle_s must be positive")
         if urlsplit(self.upstream).scheme not in ("http", "https"):
@@ -382,7 +389,9 @@ class ServeHandler(BaseHTTPRequestHandler):
         elif route == ("GET", "/_sessions"):
             reply(200, {"sessions": state.registry.list()})
         elif route == ("GET", "/_captures"):
-            reply(200, {"turns": state.store.snapshot()})
+            # ``dropped`` counts the turns that the store's bounds removed: a reader that sees more than 0 has
+            # not seen every call.
+            reply(200, {"turns": state.store.snapshot(), "dropped": state.store.dropped})
         elif route == ("DELETE", "/_captures"):
             reply(200, {"cleared": state.store.clear()})
         elif self.command == "GET" and path.startswith("/_sessions/") and path.endswith("/captures"):
@@ -548,7 +557,7 @@ class ServeServer(ThreadingHTTPServer):
 
 
 def run(config: ServeConfig, store: CaptureStore | None = None) -> None:
-    store = store or CaptureStore(config.capture_limit)
+    store = store or CaptureStore(config.capture_limit, config.capture_bytes)
     with ServeServer((config.listen_host, config.listen_port), build_handler(config, store)) as server:
         print(
             f"reef-client serve listening on {config.listen_host}:{config.listen_port} -> {config.upstream}",
@@ -598,6 +607,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         "without limit",
     )
     parser.add_argument(
+        "--capture-bytes",
+        type=int,
+        default=None,
+        metavar="BYTES",
+        help="keep no more than this many bytes of captured requests and responses, dropping the oldest turns "
+        "(default: the last 10000 turns, whatever their size)",
+    )
+    parser.add_argument(
         "--upstream-idle",
         type=float,
         default=30.0,
@@ -619,6 +636,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             heartbeat_s=args.heartbeat,
             send_timeout_s=args.send_timeout or None,
             upstream_idle_s=args.upstream_idle or None,
+            capture_bytes=args.capture_bytes,
         )
     except ValueError as exc:
         parser.error(str(exc))
