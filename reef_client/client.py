@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import time
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -345,8 +347,20 @@ class ReefClient:
         upstream behavior. Response header names are lowercased.
 
         Explicit arguments own the protocol headers; ``extra_headers`` only fill in what the arguments do not
-        cover, so a caller resolves a scenario or recipe override before the call.
+        cover, so a caller resolves a scenario override before the call.
+
+        ``recipe`` and ``artifact_version`` are deprecated. They send ``x-reef-recipe`` and
+        ``x-reef-artifact-version``, which a current Reef does not read: the call is answered as if they were
+        not given, also when they name what does not exist. The scenario names the recipe, and the ``model`` of a
+        model call names the artifact that answers (an artifact ID or alias, or ``active``). The headers still
+        go out, for a Reef that read them, and a ``DeprecationWarning`` says so.
         """
+        for name, value, instead in (
+            ("recipe", recipe, "the scenario names the recipe"),
+            ("artifact_version", artifact_version, "name the artifact in the model of the request"),
+        ):
+            if value:
+                warn_ignored(name, instead)
         sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
         if recipe:
             sent[RECIPE] = recipe
@@ -377,6 +391,19 @@ class ReefClient:
         headers = merged_headers(bearer(self.token), extra_headers)
         body, _ = send("GET", f"{self.service_url}{path}", headers=headers, timeout_s=self.timeout_s)
         return json_answer(body)
+
+
+def warn_ignored(name: str, instead: str) -> None:
+    """Warn the caller of this module that a current Reef ignores its argument ``name``, at the caller's own line."""
+    depth = 2
+    # The call can come through ``inference`` or ``report``: the line to name is the first outside this module.
+    while sys._getframe(depth).f_code.co_filename == __file__ and sys._getframe(depth).f_back is not None:
+        depth += 1
+    warnings.warn(
+        f"a current Reef ignores {name}: {instead}. The argument still sends its header, for an older Reef.",
+        DeprecationWarning,
+        stacklevel=depth + 1,
+    )
 
 
 __all__ = [

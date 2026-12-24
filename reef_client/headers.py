@@ -8,9 +8,11 @@ from __future__ import annotations
 
 #: The request header that names the scenario of a call.
 SCENARIO = "x-reef-scenario"
-#: The request header that names a recipe other than the scenario's.
+#: The request header that named a recipe other than the scenario's. A current Reef does not read it: the scenario
+#: names the recipe.
 RECIPE = "x-reef-recipe"
-#: The request header that names the artifact version that answers.
+#: The request header that named the artifact version that answers. A current Reef does not read it: the ``model``
+#: of a model call names the artifact.
 ARTIFACT_VERSION = "x-reef-artifact-version"
 #: The response header of an inference that names its record: the receipt.
 RECEIPT = "x-reef-agent-record-id"
