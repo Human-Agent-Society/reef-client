@@ -47,6 +47,8 @@ class HTTPSAtFirstUse(urllib.request.BaseHandler):
 
     def made(self) -> urllib.request.HTTPSHandler:
         if self.handler is None:
+            if not hasattr(urllib.request, "HTTPSHandler"):  # a Python built without ssl
+                raise urllib.error.URLError("this Python has no ssl module, so it cannot call an https address")
             handler = urllib.request.HTTPSHandler()
             handler.add_parent(self.parent)
             self.handler = handler

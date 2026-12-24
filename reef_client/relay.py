@@ -12,17 +12,19 @@ import functools
 import http.client
 import json
 import socket
-import ssl
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
+
+if TYPE_CHECKING:
+    import ssl
 
 #: The headers of one connection, which a relay never passes on (RFC 9110, section 7.6.1), with the two that it
 #: writes itself: ``Host`` and ``Content-Length``, which it computes for the body it sends.
@@ -111,6 +113,8 @@ def keep_alive(sock: socket.socket) -> None:
 def tls_context() -> ssl.SSLContext:
     """The TLS settings of every https upstream connection, made at the first one: those that ``http.client`` makes
     for a connection given none, which reads the certificates of the machine again for each call."""
+    import ssl  # here, so a Python built without it still relays to an http upstream
+
     context = ssl.create_default_context()
     context.set_alpn_protocols(["http/1.1"])
     if context.post_handshake_auth is not None:
