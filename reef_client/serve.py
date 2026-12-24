@@ -42,64 +42,38 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import http.client
 import json
 import re
 import sys
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from reef_client.sse import SSEAccumulator, synthesize_sse_events
-
-#: The headers of one connection, which a relay never passes on (RFC 9110, section 7.6.1), with the two that it
-#: writes itself: ``Host`` and ``Content-Length``, which it computes for the body it sends.
-HOP_BY_HOP = frozenset(
-    {
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-        "host",
-        "content-length",
-    }
+from reef_client.relay import (
+    Exchange,
+    HOP_BY_HOP,
+    LAST_CHUNK,
+    RECEIPT_HEADER,
+    Relay,
+    SSE_HEAD,
+    UPSTREAM_ERRORS,
+    end_to_end_headers,
 )
-_HOP_BY_HOP = HOP_BY_HOP  # the name before 0.20
-
-RECEIPT_HEADER = "x-reef-agent-record-id"
+from reef_client.relay import _HOP_BY_HOP as _HOP_BY_HOP
+from reef_client.capture import (
+    CaptureStore,
+    CapturedTurn,
+)
 
 SESSION_PREFIX = "/s/"
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._~-]+")
 
 #: The paths of the control endpoints, with those below ``/_sessions/``: serve mode answers them and forwards the rest.
 CONTROL_PATHS = frozenset({"/_session", "/_sessions", "/_captures"})
-#: The head of a Server-Sent Events response that the relay writes itself.
-SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"))
-#: The chunk that ends a chunked body.
-LAST_CHUNK = b"0\r\n\r\n"
-#: What a failed connection to the upstream raises, on the request or while its answer is read.
-UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
-
-
-def end_to_end_headers(headers: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
-    """``headers`` without those of one connection: :data:`HOP_BY_HOP` and each name that a ``Connection`` header
-    lists, as RFC 9110 has a relay remove them."""
-    pairs = list(headers)
-    listed = {
-        token.strip().lower() for name, value in pairs if name.lower() == "connection" for token in value.split(",")
-    }
-    return [(name, value) for name, value in pairs if name.lower() not in HOP_BY_HOP and name.lower() not in listed]
 
 
 def has_tools(body: dict[str, Any] | None) -> bool:
@@ -117,51 +91,6 @@ def stamp_every_post(body: dict[str, Any] | None, method: str) -> bool:
 def stamp_tool_calls(body: dict[str, Any] | None, method: str) -> bool:
     """``ServeConfig.stamp_when`` for the calls of the agent's main loop alone (``has_tools``)."""
     return method == "POST" and has_tools(body)
-
-
-@dataclass
-class CapturedTurn:
-    session_id: str
-    path: str
-    status: int
-    request: dict[str, Any] | None
-    response: dict[str, Any] | None
-    receipt: str | None
-    client_stream: bool
-    duration_s: float
-    at: float = field(default_factory=time.time)
-
-
-class CaptureStore:
-    """Thread-safe bounded store of captured turns."""
-
-    def __init__(self, limit: int = 10000) -> None:
-        self._turns: deque[CapturedTurn] = deque(maxlen=limit)
-        self._lock = threading.Lock()
-
-    def add(self, turn: CapturedTurn) -> None:
-        with self._lock:
-            self._turns.append(turn)
-
-    def snapshot(self, session_id: str | None = None) -> list[dict[str, Any]]:
-        """Each kept turn as a dict of its fields, oldest first; with ``session_id``, the turns of that session.
-
-        The lock is held only to copy the list of turns, so a long snapshot never holds a capture back. Each dict
-        is new, and its ``request`` and ``response`` are the kept objects: read them, do not change them.
-        """
-        with self._lock:
-            turns = list(self._turns)
-        return [dict(vars(turn)) for turn in turns if session_id is None or turn.session_id == session_id]
-
-    def clear(self) -> int:
-        with self._lock:
-            count = len(self._turns)
-            self._turns.clear()
-            return count
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._turns)
 
 
 class SessionRegistry:
@@ -186,280 +115,6 @@ class SessionRegistry:
     def list(self) -> list[str]:
         with self._lock:
             return sorted(self._created)
-
-
-@dataclass
-class Exchange:
-    """One forwarded call and what the upstream answered.
-
-    ``status`` is the upstream's HTTP status, or 502 when the upstream did not answer or stopped in the middle of a
-    stream; ``error`` then says why, and is None otherwise. ``response`` is the JSON value of a buffered answer, an
-    object or another value such as the string of a refusal, or the answer that a stream adds up to
-    (``SSEAccumulator``); None for a body that is not JSON. For a stream that stopped, it is what the events before
-    the stop add up to. ``body`` is the raw body of a buffered answer, and empty
-    for a stream. ``receipt`` is the upstream's ``RECEIPT_HEADER``, from the header or from the stream. ``headers``
-    are the upstream's response headers with lower-case names. ``duration_s`` is the time from the request to the
-    end of the answer.
-    """
-
-    status: int
-    response: Any
-    receipt: str | None
-    duration_s: float
-    headers: dict[str, str] = field(default_factory=dict)
-    body: bytes = b""
-    error: str | None = None
-
-
-class Relay:
-    """Forwards one request of ``client`` to an upstream and relays the answer to it.
-
-    One ``Relay`` serves one request. ``timeout_s`` bounds the upstream connection. With ``early_sse_head``, a client
-    that asked for a stream gets the SSE response head before the upstream is contacted (``begin_sse``); a failure
-    after that travels as an SSE error event. Without it, the client gets the upstream's own status and head.
-    ``client_gone`` is set once a write to the client fails: the relay then drains the upstream in silence, so the
-    exchange is still whole. ``sse_head_sent`` is set once the SSE head is committed.
-
-    ``reef_client.serve`` uses it for every forwarded call. A server with its own routes, headers and upstream URL
-    (a gateway that holds the provider key, for example) calls ``forward`` from its handler and gets the same
-    streaming, the same tolerance of a client that goes away, and the whole answer as an ``Exchange``.
-
-    The relay reads the answer as the upstream sends it, so ask the upstream for no compression
-    (``Accept-Encoding: identity``): a compressed answer reaches the client whole, but the exchange cannot read it.
-    """
-
-    def __init__(self, client: BaseHTTPRequestHandler, *, timeout_s: float = 7200.0, early_sse_head: bool = True):
-        self.client = client
-        self.timeout_s = timeout_s
-        self.early_sse_head = early_sse_head
-        self.client_gone = False
-        self.sse_head_sent = False
-
-    def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
-        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one."""
-        self.client.send_response(status)
-        for name, value in headers:
-            self.client.send_header(name, value)
-        if length is None:
-            self.client.send_header("Transfer-Encoding", "chunked")
-        else:
-            self.client.send_header("Content-Length", str(length))
-        try:
-            self.client.end_headers()
-        except ConnectionError:
-            self.client_gone = True
-
-    def reply_json(self, status: int, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload).encode()
-        self.send_head(status, [("Content-Type", "application/json")], length=len(body))
-        self.write(body)
-
-    def reply_error(self, status: int, message: str) -> None:
-        with contextlib.suppress(Exception):
-            self.reply_json(status, {"error": {"message": message}})
-
-    def write(self, data: bytes) -> bool:
-        """Write to the agent, tolerating an agent that has gone away.
-
-        A client that times out, is killed, or simply stops reading is an
-        ordinary event for a sidecar, not a fault: the exchange upstream
-        already happened and its capture is what the harness came for.
-        Letting the write raise loses that capture and prints a traceback
-        for something nobody can act on, so the disconnect is recorded and
-        the relay is allowed to finish.
-        """
-        if self.client_gone:
-            return False
-        try:
-            self.client.wfile.write(data)
-            return True
-        except ConnectionError:
-            self.client_gone = True
-            return False
-
-    def write_chunk(self, data: bytes) -> None:
-        if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
-            with contextlib.suppress(ConnectionError):
-                self.client.wfile.flush()
-
-    def begin_sse(self) -> None:
-        """Commit the SSE response head before reef has answered.
-
-        Agents often sit behind a transparent egress proxy whose deadline
-        for a response head is seconds (harbor's gost sidecar: 15s), while
-        reef legitimately stalls for minutes — a weight publish pauses the
-        engine mid-update. A streaming client asked for SSE, so the head
-        carries no information worth waiting for; sending it immediately
-        makes the head latency a property of this process, not of GPU
-        load. The price: the receipt header cannot ride a streamed reply
-        (it is not known yet) — it stays available in the capture.
-        """
-        self.send_head(200, SSE_HEAD)
-        with contextlib.suppress(ConnectionError):
-            self.client.wfile.flush()
-        self.sse_head_sent = True
-
-    def stream_error(self, message: str, status: int = 502) -> None:
-        """After the head is committed, an error is an event, not a status.
-
-        An OpenAI-style client parses the error payload and raises — a far
-        better failure than the cut socket it would otherwise see.
-        """
-        event = {"error": {"message": message, "type": "reef_client_serve", "code": status}}
-        self.write_chunk(f"data: {json.dumps(event)}\n\n".encode())
-        self.write(LAST_CHUNK)
-
-    def write_synthesized(self, completion: dict[str, Any], include_usage: bool, receipt: str | None) -> None:
-        """Write the buffered ``completion`` as the events of a stream, and end the body."""
-        for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
-            self.write_chunk(event.encode())
-        self.write(LAST_CHUNK)
-
-    def forward(
-        self,
-        method: str,
-        url: str,
-        body: bytes | None,
-        headers: Mapping[str, str],
-        *,
-        client_stream: bool = False,
-        include_usage: bool = False,
-        on_exchange: Callable[[Exchange], None] | None = None,
-    ) -> Exchange:
-        """Send ``body`` to ``url`` with ``headers``, relay the answer to the client, and return the exchange.
-
-        ``url`` is the whole address of the upstream route, with its path and query. ``client_stream`` says that the
-        client asked for a stream, and ``include_usage`` that it asked for the usage in it; both matter only when
-        the upstream answers a buffered completion to such a client, which then gets it as a stream.
-
-        ``on_exchange`` gets the exchange of an upstream that answered, before the client gets the end of the
-        answer: the whole body of a buffered answer, or the last chunk of a stream. So a client that acts on its
-        answer finds what ``on_exchange`` kept, a capture for example. It is not called when the upstream did not
-        answer, or stopped in the middle of a stream: the exchange then has its ``error``.
-        """
-        parsed = urlsplit(url)
-        target = parsed.path or "/"
-        if parsed.query:
-            target += f"?{parsed.query}"
-        # The head goes out before reef is even contacted: from here on
-        # nothing between the agent and this process can time the response
-        # head out, no matter how long the engine stalls.
-        if client_stream and self.early_sse_head:
-            self.begin_sse()
-
-        started = time.monotonic()
-        conn: http.client.HTTPConnection | None = None
-        try:
-            # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
-            # answered with a redirect and an empty body, which the agent sees as an empty completion.
-            connect = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-            conn = connect(parsed.hostname or "", parsed.port, timeout=self.timeout_s)
-            conn.request(method, target, body=body, headers=dict(headers))
-            response = conn.getresponse()
-        except Exception as exc:
-            message = f"reef-client serve: {exc}"
-            if self.sse_head_sent:
-                self.stream_error(message)
-            else:
-                self.reply_error(502, message)
-            if conn is not None:
-                conn.close()
-            return Exchange(502, None, None, time.monotonic() - started, error=message)
-
-        try:
-            return self.relay(response, client_stream, include_usage, started, on_exchange)
-        finally:
-            conn.close()
-
-    def relay(
-        self,
-        response: http.client.HTTPResponse,
-        client_stream: bool,
-        include_usage: bool,
-        started: float,
-        on_exchange: Callable[[Exchange], None] | None,
-    ) -> Exchange:
-        response_headers = {key.lower(): value for key, value in response.getheaders()}
-        receipt = response_headers.get(RECEIPT_HEADER)
-
-        if "text/event-stream" in response_headers.get("content-type", ""):
-            accumulator, failure = self.relay_stream(response)
-            receipt = accumulator.agent_record_id or receipt
-            duration_s = time.monotonic() - started
-            if failure is not None:
-                # The client has the head and some events: the failure is one more event, as for a head sent early.
-                self.stream_error(failure)
-                return Exchange(502, accumulator.completion, receipt, duration_s, response_headers, error=failure)
-            exchange = Exchange(response.status, accumulator.completion, receipt, duration_s, response_headers)
-            if on_exchange is not None:
-                on_exchange(exchange)
-            self.write(LAST_CHUNK)
-            return exchange
-
-        try:
-            payload = response.read()
-        except UPSTREAM_ERRORS as exc:
-            message = f"reef-client serve: the upstream stopped in its answer: {exc!r}"
-            if self.sse_head_sent:
-                self.stream_error(message)
-            else:
-                self.reply_error(502, message)
-            return Exchange(502, None, receipt, time.monotonic() - started, response_headers, error=message)
-        completion: Any = None
-        with contextlib.suppress(ValueError):  # not JSON, or not UTF-8
-            completion = json.loads(payload)
-        exchange = Exchange(
-            response.status, completion, receipt, time.monotonic() - started, response_headers, payload
-        )
-        if on_exchange is not None:
-            on_exchange(exchange)
-
-        if self.sse_head_sent:
-            # The head is committed: an upstream failure becomes an error
-            # event, a buffered completion is re-synthesized as SSE.
-            if response.status >= 400 or not isinstance(completion, dict):
-                detail = payload.decode("utf-8", "replace")[:2048] or "empty upstream response"
-                self.stream_error(detail, status=response.status)
-            else:
-                self.write_synthesized(completion, include_usage, receipt)
-            return exchange
-
-        if not client_stream or response.status >= 400 or not self.early_sse_head:
-            # Buffered relay; upstream errors keep their status verbatim.
-            self.send_head(response.status, end_to_end_headers(response.getheaders()), length=len(payload))
-            self.write(payload)
-            return exchange
-
-        # The client asked for a stream but the upstream answered a
-        # buffered completion (force_non_stream): re-synthesize SSE.
-        if not isinstance(completion, dict):
-            self.reply_error(502, "reef-client serve: upstream returned non-JSON for a streaming request")
-            return exchange
-        self.send_head(200, SSE_HEAD)
-        self.write_synthesized(completion, include_usage, receipt)
-        return exchange
-
-    def relay_stream(self, response: http.client.HTTPResponse) -> tuple[SSEAccumulator, str | None]:
-        """Pass the upstream's stream to the client chunk by chunk; the accumulator that read it, and why the
-        upstream stopped before the end of its stream, or None for a whole stream."""
-        if not self.sse_head_sent:
-            self.send_head(response.status, end_to_end_headers(response.getheaders()))
-
-        accumulator = SSEAccumulator()
-        failure = None
-        while True:
-            try:
-                # read1 returns what has arrived, so a streamed reply reaches the agent as it is written.
-                chunk = response.read1(16384)
-            except UPSTREAM_ERRORS as exc:
-                failure = f"reef-client serve: the upstream stopped in its stream: {exc!r}"
-                break
-            if not chunk:
-                break
-            accumulator.feed(chunk)
-            self.write_chunk(chunk)
-        accumulator.finish()
-        return accumulator, failure
 
 
 @dataclass
@@ -765,6 +420,34 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.stamp_tools_only:
         config.stamp_when = stamp_tool_calls
     run(config)
+
+
+__all__ = [
+    "CONTROL_PATHS",
+    "HOP_BY_HOP",
+    "LAST_CHUNK",
+    "RECEIPT_HEADER",
+    "SESSION_PREFIX",
+    "SSE_HEAD",
+    "UPSTREAM_ERRORS",
+    "CaptureStore",
+    "CapturedTurn",
+    "Exchange",
+    "Relay",
+    "RequestRefusedError",
+    "ServeConfig",
+    "ServeHandler",
+    "ServeServer",
+    "ServeState",
+    "SessionRegistry",
+    "build_handler",
+    "end_to_end_headers",
+    "has_tools",
+    "main",
+    "run",
+    "stamp_every_post",
+    "stamp_tool_calls",
+]
 
 
 if __name__ == "__main__":

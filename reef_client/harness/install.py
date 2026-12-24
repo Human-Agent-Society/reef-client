@@ -1,54 +1,13 @@
-"""Run an agent on the harness Reef evolves, over the person's own configuration, and keep the two in sync.
-
-    reef-client harness connect [SCENARIO] [--reef URL] [--harness-url URL]
-    reef-client harness run [SCENARIO] [-- AGENT ARGS]
-    reef-client harness sync [SCENARIO] [--discard]
-    reef-client harness status [SCENARIO]
-    reef-client harness disconnect [SCENARIO] [--discard]
-
-``connect`` sets a machine up in one command. It asks only for the harness,
-when Reef serves more than one, and the token, when Reef refuses the call
-without one (else ``REEF_TOKEN``); the Reef URL is ``--reef`` or
-``REEF_URL``. The harness routes, which read the head and take the sends, are
-at ``--harness-url`` or ``REEF_HARNESS_URL``, by default the Reef URL: name the
-harness service of a split deployment there. It installs the harness's head in
-a directory that this client owns. The artifact there is a plugin of the agent, and the agent's own
-commands, which the artifact names (``register``), install it, such as
-``claude plugin install`` or ``pi install``: the agent then loads it in every
-session, beside the person's own configuration, which this client never
-reads or writes. ``connect`` and each ``run`` run those commands once per
-installed artifact, while no other session runs on the install, and
-``disconnect`` undoes them (``unregister``). ``connect`` first undoes them
-for the install that the agent's command ran before. It installs
-the agent, at the version Reef evaluates with, when the machine lacks it, and
-makes the agent's own command, such as ``claude``, run through Reef: a command
-of that name in this client's ``bin`` directory, put ahead on ``PATH`` in the
-shell's startup file. A session that it starts sends its model calls to Reef.
-``run`` syncs, runs the agent with the layer's arguments and variables, and
-when the agent exits sends what the session changed in the artifact, from a
-process of its own: the terminal is back at once. Reef refuses the send while a
-step runs, and the change then waits for the next ``run`` or ``sync``. ``sync`` sends the files changed since the install and
-installs the head; Reef merges the changes onto its head as each part's
-``merge`` says. An install writes only the files that differ, so a head that is
-the files just sent writes none, and it writes none while an agent session runs
-on the install. ``--discard`` drops the changes instead. ``status`` shows where
-the install stands, and ``disconnect`` removes it and the agent command it added.
-
-The client knows no adapter: the head, in the client form, carries the files,
-the command and the templates of the files that sync. The token comes from
-``REEF_TOKEN`` on ``connect``, and the install keeps it.
+"""One scenario's harness installed on this machine as a layer: its record, the routes of the Reef it syncs with,
+and the install, sync and run of the agent on it.
 """
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import fcntl
-import getpass
-import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -56,72 +15,24 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from reef_client.client import ReefClient, ReefClientError
-
-#: The record of an install, inside the install directory.
-INSTALL_FILE = ".reef-install.json"
-#: The key that Reef writes in the files and variables of a client install, which the client replaces with its token.
-TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
-#: The key an install gets when the client has no token: some agents refuse to start without one.
-NO_TOKEN_KEY = "reef"
-#: Seconds the sync before a run waits for each answer, so a Reef that does not answer delays a session little.
-RUN_SYNC_TIMEOUT_S = 2.0
-#: The lock that each run holds, shared, while its agent runs; an install that writes files holds it alone.
-SESSION_LOCK = ".reef-session.lock"
-#: The lock that a sync holds, so two syncs of one install never run at once.
-SYNC_LOCK = ".reef-sync.lock"
-#: The report of the sync that a run starts in the background when its agent exits; the next run prints it.
-SYNC_LOG = ".reef-sync.log"
-#: The lines around what ``connect`` adds to the shell's startup file, so ``disconnect`` finds it again.
-PROFILE_BLOCK = ("# >>> reef-client >>>", "# <<< reef-client <<<")
-#: The line of an agent command that names the scenario it runs.
-COMMAND_SCENARIO = re.compile(r"^# reef-client scenario: (.+)$", re.MULTILINE)
-
-
-class HarnessSyncError(RuntimeError):
-    """A sync that cannot go on, with what the person should do next."""
-
-
-def data_root() -> Path:
-    """Where this client keeps its files: ``$XDG_DATA_HOME/reef-client``."""
-    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(data_home) / "reef-client"
-
-
-def installs_root() -> Path:
-    """Where this client keeps its installs: ``data_root()/harness``."""
-    return data_root() / "harness"
-
-
-def commands_root() -> Path:
-    """Where this client keeps the agent commands that run through Reef: ``data_root()/bin``, ahead on ``PATH``."""
-    return data_root() / "bin"
-
-
-def agents_root() -> Path:
-    """Where this client installs an agent that the machine lacks: ``data_root()/agents/<binary>``."""
-    return data_root() / "agents"
-
-
-def install_directory(scenario: str | None) -> Path:
-    """The install of ``scenario``, or of the only scenario installed when ``scenario`` is ``None``."""
-    if scenario is not None:
-        return installs_root() / scenario
-    found = sorted(path.parent.name for path in installs_root().glob(f"*/{INSTALL_FILE}"))
-    if len(found) != 1:
-        listed = f"installed: {', '.join(found)}" if found else "none is installed"
-        raise HarnessSyncError(f"name the scenario; {listed}")
-    return installs_root() / found[0]
-
-
-def file_pattern(templates: Sequence[str]) -> re.Pattern[str]:
-    """One pattern that matches the render paths of an adapter's harness files: ``{name}`` is one path segment."""
-    parts = [re.escape(template).replace(re.escape("{name}"), "[^/]+") for template in templates]
-    return re.compile("|".join(f"(?:{part})" for part in parts) or "(?!)")
+from reef_client.harness.agent import find_agent
+from reef_client.harness.files import digest, file_pattern, synced_files
+from reef_client.harness.layout import (
+    INSTALL_FILE,
+    NO_TOKEN_KEY,
+    SESSION_LOCK,
+    SYNC_LOCK,
+    SYNC_LOG,
+    TOKEN_PLACEHOLDER,
+    HarnessSyncError,
+    locked,
+)
+from reef_client.harness.shell import unroute
 
 
 def required(manifest: Mapping[str, Any]) -> list[str]:
@@ -131,194 +42,6 @@ def required(manifest: Mapping[str, Any]) -> list[str]:
         f"the artifact requires {item.get('kind')} {item.get('name')}: {item.get('prompt') or 'no prompt given'}"
         for item in manifest.get("requires") or []
     ]
-
-
-def digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
-    """The harness files under ``directory``, by render path: each file whose relative path matches one of
-    ``templates``, as ``file_pattern`` reads them.
-
-    Only the directories that a template names are listed, so the cost follows the harness files and not what else
-    the directory holds, such as an agent's sessions or its packages. A link is never followed, to a file or to a
-    directory: what it names is outside the install. A file that is not UTF-8 text is no harness file.
-    """
-    pattern = file_pattern(templates)
-    found: set[Path] = set()
-    for template in templates:
-        found.update(template_matches(directory, template.split("/")))
-    files: dict[str, str] = {}
-    for path in sorted(found):
-        relative = path.relative_to(directory).as_posix()
-        if pattern.fullmatch(relative):
-            try:
-                files[relative] = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-    return files
-
-
-def template_matches(directory: Path, segments: Sequence[str]) -> Iterator[Path]:
-    """The regular files below ``directory`` whose path matches ``segments``, the path segments of a template; no
-    path that goes through a link.
-
-    Each segment is matched against the names that its directory lists, so a name matches in its own case on any
-    filesystem, and a segment that is empty, ``.`` or ``..`` matches nothing: no template reads outside
-    ``directory``.
-    """
-    segment, rest = segments[0], segments[1:]
-    if segment in ("", ".", ".."):
-        return
-    names = file_pattern([segment])
-    try:
-        entries = [entry for entry in directory.iterdir() if names.fullmatch(entry.name)]
-    except OSError:
-        return
-    for entry in entries:
-        if entry.is_symlink():
-            continue
-        if not rest:
-            if entry.is_file():
-                yield entry
-        elif entry.is_dir():
-            yield from template_matches(entry, rest)
-
-
-@contextlib.contextmanager
-def locked(path: Path, operation: int) -> Iterator[bool]:
-    """Hold ``fcntl.flock(operation)`` on the file ``path`` for the block; whether it is held: false only when
-    ``operation`` has ``LOCK_NB`` and another process holds a lock that conflicts. Closing the file releases it."""
-    with path.open("a") as file:
-        try:
-            fcntl.flock(file, operation)
-            held = True
-        except BlockingIOError:
-            held = False
-        yield held
-
-
-def ask(question: str, *, secret: bool = False) -> str:
-    """The person's typed answer to ``question``; HarnessSyncError without a terminal to ask in."""
-    if not sys.stdin.isatty():
-        raise HarnessSyncError(f"{question} (no terminal to ask in: pass it as an option or a variable)")
-    return (getpass.getpass(f"{question} ") if secret else input(f"{question} ")).strip()
-
-
-def find_agent(binary: str) -> str | None:
-    """The agent's own executable on ``PATH``, skipping this client's agent commands, which would run Reef again."""
-    commands = commands_root().resolve()
-    entries = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
-    return shutil.which(binary, path=os.pathsep.join(entry for entry in entries if Path(entry).resolve() != commands))
-
-
-def install_agent(binary: str, install: Mapping[str, Any]) -> str:
-    """Install ``install``, the agent's pinned vendor install, under ``agents_root()``; the installed executable.
-
-    HarnessSyncError when the install is not an npm package, npm is missing, or npm fails.
-    """
-    package = f"{install.get('package')}@{install.get('version')}"
-    if install.get("kind") != "npm":
-        raise HarnessSyncError(f"{binary} is not installed: install {package} yourself, then connect again")
-    npm = shutil.which("npm")
-    if npm is None:
-        raise HarnessSyncError(
-            f"{binary} is not installed, and installing it needs npm: install Node.js, or {package}"
-        )
-    prefix = agents_root() / binary
-    prefix.mkdir(parents=True, exist_ok=True)
-    arguments = [npm, "install", "--prefix", str(prefix), "--no-fund", "--no-audit", "--loglevel=error", package]
-    done = subprocess.run(arguments, capture_output=True, text=True, check=False)
-    executable = prefix / str(install.get("binary_path"))
-    if done.returncode != 0 or not executable.is_file():
-        raise HarnessSyncError(f"npm could not install {package}: {done.stderr.strip()[-400:]}")
-    return str(executable)
-
-
-def installed_agent(binary: str, install: Mapping[str, Any] | None) -> str | None:
-    """The executable that an earlier ``install_agent`` left for ``binary``, or ``None``."""
-    if install is None:
-        return None
-    executable = agents_root() / binary / str(install.get("binary_path"))
-    return str(executable) if executable.is_file() else None
-
-
-def shell_profile() -> Path | None:
-    """The startup file of the person's shell, by ``$SHELL``: zsh, bash or fish; ``None`` for another shell."""
-    shell = Path(os.environ.get("SHELL", "")).name
-    home = Path.home()
-    if shell == "zsh":
-        return Path(os.environ.get("ZDOTDIR") or home) / ".zshrc"
-    if shell == "bash":
-        # macOS terminals start login shells, which read .bash_profile instead of .bashrc.
-        return home / (".bash_profile" if sys.platform == "darwin" else ".bashrc")
-    if shell == "fish":
-        return home / ".config" / "fish" / "config.fish"
-    return None
-
-
-def path_line(profile: Path) -> str:
-    """The line of ``profile`` that puts ``commands_root()`` ahead on ``PATH``."""
-    if profile.name == "config.fish":
-        return f"fish_add_path --prepend {shlex.quote(str(commands_root()))}"
-    return f'export PATH={shlex.quote(str(commands_root()))}:"$PATH"'
-
-
-def command_scenario(command: Path) -> str | None:
-    """The scenario an agent command of this client runs, or ``None`` when ``command`` is not one."""
-    if not command.is_file():
-        return None
-    match = COMMAND_SCENARIO.search(command.read_text(encoding="utf-8", errors="replace"))
-    return None if match is None else match.group(1)
-
-
-def route_through_reef(binary: str, scenario: str, directory: Path) -> tuple[str | None, Path | None]:
-    """Make ``binary`` run through Reef's ``scenario``, installed at ``directory``: an agent command of that name in
-    ``commands_root()``, and ``commands_root()`` ahead on ``PATH`` in the shell's startup file.
-
-    Returns the scenario the command ran before, if any, and the startup file, ``None`` when the shell is not one
-    this client knows.
-    """
-    command = commands_root() / binary
-    previous = command_scenario(command)
-    command.parent.mkdir(parents=True, exist_ok=True)
-    command.write_text(
-        "#!/bin/sh\n"
-        f"# reef-client scenario: {scenario}\n"
-        f"# Runs {binary} through Reef. Undo with: reef-client harness disconnect {scenario}\n"
-        f"exec {shlex.quote(sys.executable)} -m reef_client harness run {shlex.quote(scenario)}"
-        f' --dir {shlex.quote(str(directory.resolve()))} -- "$@"\n',
-        encoding="utf-8",
-    )
-    command.chmod(0o755)
-    profile = shell_profile()
-    if profile is not None:
-        text = profile.read_text(encoding="utf-8") if profile.is_file() else ""
-        if PROFILE_BLOCK[0] not in text:
-            block = "\n".join([PROFILE_BLOCK[0], path_line(profile), PROFILE_BLOCK[1]])
-            profile.parent.mkdir(parents=True, exist_ok=True)
-            profile.write_text(f"{text.rstrip()}\n\n{block}\n" if text.strip() else f"{block}\n", encoding="utf-8")
-    return previous, profile
-
-
-def unroute(binary: str, scenario: str) -> bool:
-    """Remove the agent command ``binary`` when it runs ``scenario``, and the startup file's block once no command
-    is left; whether a command was removed."""
-    command = commands_root() / binary
-    if command_scenario(command) != scenario:
-        return False
-    command.unlink()
-    if not any(commands_root().iterdir()):
-        commands_root().rmdir()
-        profile = shell_profile()
-        if profile is not None and profile.is_file():
-            text = profile.read_text(encoding="utf-8")
-            start, end = text.find(PROFILE_BLOCK[0]), text.find(PROFILE_BLOCK[1])
-            if 0 <= start < end:
-                kept = text[:start].rstrip("\n") + text[end + len(PROFILE_BLOCK[1]) :]
-                profile.write_text(kept.rstrip("\n") + "\n" if kept.strip() else "", encoding="utf-8")
-    return True
 
 
 class HarnessInstall:
@@ -717,71 +440,6 @@ class HarnessInstall:
         return status
 
 
-def choose_harness(rows: Sequence[Mapping[str, Any]]) -> str:
-    """The scenario of the harness the person picks from Reef's ``rows``: the only one without asking, else by its
-    number, its agent or its name; a name of their own when Reef has none yet."""
-    if len(rows) == 1:
-        return str(rows[0]["scenario"])
-    if not rows:
-        return ask("Reef has no harness yet. Name one:") or "default"
-    for number, row in enumerate(rows, start=1):
-        print(f"  {number}. {row.get('adapter') or 'harness'}  {row.get('scenario')}")
-    answer = ask("Harness:")
-    if answer.isdigit() and 1 <= int(answer) <= len(rows):
-        return str(rows[int(answer) - 1]["scenario"])
-    matches = [row for row in rows if answer in (row.get("scenario"), row.get("adapter"))]
-    if len(matches) != 1:
-        raise HarnessSyncError(f"pick a harness by its number: {answer!r} names {len(matches)} of them")
-    return str(matches[0]["scenario"])
-
-
-def connect(scenario: str | None, reef_url: str | None, directory: Path | None, harness_url: str | None = None) -> str:
-    """Set this machine up for ``scenario``'s harness: install its head as a layer, install the agent when the
-    machine lacks it, and make the agent's own command run through Reef; what the person must still know.
-
-    It asks only for the harness, when Reef serves more than one, and the token, when Reef refuses the call without
-    one; the URL is asked for only when neither ``reef_url`` nor ``REEF_URL`` gives it. The list and the create of
-    scenarios go to the Reef URL; the head and the sends go to ``harness_url``, else ``REEF_HARNESS_URL``, else the
-    Reef URL.
-    """
-    reef_url = reef_url or os.environ.get("REEF_URL") or ask("Reef URL:")
-    harness_url = harness_url or os.environ.get("REEF_HARNESS_URL") or None
-    token = os.environ.get("REEF_TOKEN") or None
-    try:
-        rows = ReefClient(reef_url, token=token).scenarios()
-    except ReefClientError as exc:
-        if exc.status != 401:
-            raise
-        token = ask("Reef token:", secret=True) or None
-        rows = ReefClient(reef_url, token=token).scenarios()
-    scenario = scenario or choose_harness(rows)
-    install = HarnessInstall.create(directory or installs_root() / scenario, reef_url, scenario, token, harness_url)
-    manifest = install.connect()
-    binary, pinned = manifest["run"]["binary"], manifest["run"].get("install")
-    agent = find_agent(binary) or installed_agent(binary, pinned)
-    if agent is None and pinned is None:
-        raise HarnessSyncError(f"{binary} is not installed: install it, then connect again")
-    if agent is None:
-        # npm takes a while, so the person learns why the command waits.
-        print(f"installing {binary} {pinned['version']}...", file=sys.stderr)
-        agent = install_agent(binary, pinned)
-    install.record["agent"] = agent
-    install.save()
-    # The agent loads every artifact it has installed, so the one its command ran before leaves first.
-    before = command_scenario(commands_root() / binary)
-    lines = required(manifest)
-    if before not in (None, scenario) and (installs_root() / before / INSTALL_FILE).is_file():
-        lines.extend(HarnessInstall.open(installs_root() / before).unregister())
-    install.register()
-    previous, profile = route_through_reef(binary, scenario, install.directory)
-    if previous not in (None, scenario):
-        lines.append(f"{binary} now runs {scenario} instead of {previous}")
-    if profile is None:
-        lines.append(f"put {commands_root()} first on PATH: reef-client knows no startup file of your shell")
-    lines.append(f"Done. Open a new terminal and run {binary}.")
-    return "\n".join(lines)
-
-
 def failure_text(exc: ReefClientError | OSError) -> str:
     """``exc`` for a person: a refusal's status, its message without the JSON around it, and the request ID that the
     Reef logs hold, when the answer names one; the text of an ``OSError``."""
@@ -791,75 +449,8 @@ def failure_text(exc: ReefClientError | OSError) -> str:
     return f"Reef service returned {exc.status}: {exc.message[:400]}{request}"
 
 
-def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
-    """The arguments before the first ``--``, and the agent's arguments after it."""
-    if "--" not in argv:
-        return argv, []
-    index = argv.index("--")
-    return argv[:index], argv[index + 1 :]
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    ours, agent_args = split_command(list(sys.argv[1:] if argv is None else argv))
-    parser = argparse.ArgumentParser(prog="reef-client harness", description=__doc__.split("\n\n")[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-    connect_command = commands.add_parser("connect", help="set this machine up: the layer, the agent and its command")
-    connect_command.add_argument("scenario", nargs="?", help="the harness's scenario; asked for when Reef has several")
-    connect_command.add_argument("--reef", help="the Reef URL, such as http://127.0.0.1:8900; else REEF_URL")
-    connect_command.add_argument(
-        "--harness-url",
-        help="the address of the harness routes, such as a split deployment's harness service; else "
-        "REEF_HARNESS_URL, else the Reef URL",
-    )
-    for name, help in (
-        ("run", "sync, run the agent, and send its changes when it exits; arguments after -- go to the agent"),
-        ("sync", "send the changed files and install the head"),
-        ("status", "show the installed artifact, the head and the changed files"),
-        ("disconnect", "remove the install"),
-    ):
-        command = commands.add_parser(name, help=help)
-        command.add_argument("scenario", nargs="?", help="the scenario; optional when only one is installed")
-        if name in ("sync", "disconnect"):
-            command.add_argument("--discard", action="store_true", help="drop the changed files")
-    for command in commands.choices.values():
-        command.add_argument("--dir", type=Path, help="the install directory")
-    arguments = parser.parse_args(ours)
-    if agent_args and arguments.command != "run":
-        parser.error("only run takes the agent's arguments after --")
-    try:
-        if arguments.command == "connect":
-            print(connect(arguments.scenario, arguments.reef, arguments.dir, arguments.harness_url))
-            return
-        directory = arguments.dir or install_directory(arguments.scenario)
-        timeout_s = RUN_SYNC_TIMEOUT_S if arguments.command == "run" else 60.0
-        install = HarnessInstall.open(directory, timeout_s=timeout_s)
-        if arguments.command == "run":
-            raise SystemExit(install.run(agent_args))
-        if arguments.command == "sync":
-            with locked(directory / SYNC_LOCK, fcntl.LOCK_EX):
-                print(install.sync(discard=arguments.discard))
-        elif arguments.command == "status":
-            print(install.status())
-        else:
-            print(install.disconnect(discard=arguments.discard))
-    except HarnessSyncError as exc:
-        raise SystemExit(f"reef-client harness: {exc}") from exc
-    except (ReefClientError, OSError) as exc:
-        # The send after a run reports to a file the next run prints: a line, not a traceback.
-        raise SystemExit(f"reef-client harness: {failure_text(exc)}") from exc
-
-
 __all__ = [
-    "INSTALL_FILE",
-    "TOKEN_PLACEHOLDER",
     "HarnessInstall",
-    "HarnessSyncError",
-    "commands_root",
-    "connect",
-    "find_agent",
-    "install_agent",
-    "installs_root",
-    "main",
-    "route_through_reef",
-    "unroute",
+    "failure_text",
+    "required",
 ]
