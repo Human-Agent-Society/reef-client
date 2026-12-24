@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from reef_client.provider_protocol import fold_stream, stream_events
+from reef_client.provider_protocol import StreamFold, fold_stream, stream_events
 from reef_client.serve import CaptureStore, ServeConfig, build_handler
 from reef_client.sse import SSEAccumulator
 
@@ -44,6 +46,75 @@ def test_reasoning_details_fragments_join_by_index() -> None:
     assert response["choices"][0]["message"]["reasoning_details"] == [
         {"index": 0, "type": "reasoning.text", "text": "think more", "signature": "s"}
     ]
+
+
+def token_chunk(token_id: int) -> dict[str, object]:
+    """One chunk of a reply with every field that adds up, and a reasoning detail that joins no other."""
+    delta = {
+        "reasoning_content": "word ",
+        "reasoning_details": [{"index": 0, "type": "reasoning.text", "text": "word "}, {"type": "reasoning.other"}],
+    }
+    return chunk(delta, token_ids=[token_id], logprobs={"content": [{"token": "word ", "logprob": -0.5}]})
+
+
+def test_a_response_and_the_events_stay_as_they_were_when_the_stream_goes_on() -> None:
+    events = [token_chunk(token_id) for token_id in range(3)]
+    sent = copy.deepcopy(events)
+    fold = StreamFold()
+    fold.add(events[0])
+    fold.add(events[1])
+    early = fold.response
+    kept = copy.deepcopy(early)
+
+    fold.add(events[2])
+
+    assert early == kept
+    assert events == sent
+    assert fold.response is not None
+    assert fold.response["choices"][0]["token_ids"] == [0, 1, 2]
+
+
+def test_the_citations_of_a_block_add_up_in_a_list_of_the_fold() -> None:
+    def block_delta(delta: dict[str, object]) -> dict[str, object]:
+        return {"type": "content_block_delta", "index": 0, "delta": delta}
+
+    for started in ([], None):
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "citations": started}},
+            block_delta({"type": "citations_delta", "citation": {"cited_text": "a"}}),
+            block_delta({"type": "citations_delta", "citations": [{"cited_text": "b"}]}),
+            block_delta({"type": "citations_delta", "citation": {"cited_text": "c"}}),
+        ]
+        sent = copy.deepcopy(events)
+        fold = StreamFold()
+        for event in events[:2]:
+            fold.add(event)
+        early = fold.response
+        for event in events[2:]:
+            fold.add(event)
+
+        assert early is not None and early["content"][0]["citations"] == [{"cited_text": "a"}]
+        assert events == sent
+        response = fold.response
+        assert response is not None
+        assert [citation["cited_text"] for citation in response["content"][0]["citations"]] == ["a", "b", "c"]
+
+
+def test_a_long_reply_folds_in_time_of_its_length() -> None:
+    chunk_count = 60_000
+    events = [token_chunk(token_id) for token_id in range(chunk_count)]
+    started = time.process_time()
+
+    response = fold_stream(events)
+
+    # About 0.3 seconds. A fold that copies or searches the reply so far at each chunk takes many times longer.
+    assert time.process_time() - started < 5
+    assert response is not None
+    choice = response["choices"][0]
+    assert choice["token_ids"] == list(range(chunk_count))
+    assert len(choice["logprobs"]["content"]) == chunk_count
+    assert choice["message"]["reasoning_content"] == "word " * chunk_count
+    assert choice["message"]["reasoning_details"][0]["text"] == "word " * chunk_count
 
 
 def test_the_receipt_is_read_from_the_last_event_of_each_dialect() -> None:
