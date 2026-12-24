@@ -57,6 +57,9 @@ class SSEFrameDecoder:
         """
         frames: list[bytes] = []
         position = 0
+        if chunk.__class__ is not bytes:
+            # A ``bytearray`` or a ``memoryview``: the frames are ``bytes`` whatever the chunk is.
+            chunk = bytes(chunk)
         if self.buffer:
             position = self.feed_steps(chunk, frames, to_frame_end=True)
         if position < len(chunk) and not self.buffer and chunk.find(b"\r", position) < 0:

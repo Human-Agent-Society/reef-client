@@ -74,3 +74,11 @@ def test_a_payload_is_read_as_json_loads_reads_it(payload: str) -> None:
 
 def test_a_payload_with_a_byte_order_mark_is_no_json() -> None:
     assert list(frame_values('data: \ufeff{"a": 1}\n\n'.encode())) == []
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+def test_the_frames_are_bytes_whatever_holds_the_chunk(kind) -> None:
+    decoder = SSEFrameDecoder()
+    frames = decoder.feed(kind(b"data: 1\n\ndata: 2\r\n\r\ndata: 3\n\ndata: par"))
+    assert frames == (b"data: 1\n\n", b"data: 2\r\n\r\n", b"data: 3\n\n")
+    assert all(type(frame) is bytes for frame in frames) and decoder.finish() == b"data: par"
