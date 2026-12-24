@@ -301,7 +301,7 @@ class StreamFold:
         # This loop runs for each token of a reply. A chunk as its dialect has it passes each check below by the
         # class of its value alone; ``objects``, ``object_of`` and ``index_of`` say what the checks are for.
         choices = chunk.get("choices")
-        for choice in choices if choices.__class__ is list else ():
+        for choice in choices if choices.__class__ is list else items_of(choices):
             if choice.__class__ is not dict and not isinstance(choice, Mapping):
                 continue
             index = choice.get("index", 0)
@@ -338,7 +338,7 @@ class StreamFold:
                     slot["choice"][field] = LogprobsSum()
                 add_to_field(slot["choice"], field, value)
             calls = delta.get("tool_calls")
-            for call in calls if calls.__class__ is list else ():
+            for call in calls if calls.__class__ is list else items_of(calls):
                 if call.__class__ is not dict and not isinstance(call, Mapping):
                     continue
                 index = call.get("index", 0)
@@ -384,7 +384,7 @@ class StreamFold:
         if kind == "message_start" and isinstance(event.get("message"), dict):
             self.message = dict(event["message"])
             content = self.message.get("content")
-            for index, block in enumerate(content if isinstance(content, list) else []):
+            for index, block in enumerate(items_of(content)):
                 if isinstance(block, dict):
                     self.blocks[index] = dict(block)
             return
@@ -529,7 +529,13 @@ class StreamFold:
 def objects(value: Any) -> list[Mapping[str, Any]]:
     """The objects of ``value`` when it is a list, and none for any other value: a stream can hold a value of
     another type where its dialect has a list of objects, and such a value costs its own content, never the fold."""
-    return [item for item in value if isinstance(item, Mapping)] if isinstance(value, list) else []
+    return [item for item in items_of(value) if isinstance(item, Mapping)]
+
+
+def items_of(value: Any) -> Sequence[Any]:
+    """``value`` when it is a list or a tuple, which a caller that builds its events in Python may give, else no
+    item."""
+    return value if isinstance(value, (list, tuple)) else ()
 
 
 def object_of(value: Any) -> Mapping[str, Any]:
@@ -576,6 +582,7 @@ __all__ = [
     "fold_stream",
     "in_order",
     "index_of",
+    "items_of",
     "merge_reasoning_details",
     "object_of",
     "objects",
