@@ -445,3 +445,62 @@ def test_a_body_shorter_than_its_length_is_a_400_and_not_forwarded_cut(proxy, de
     answer = raw_exchange(port, head + REQUEST)
     assert answer.startswith(b"HTTP/1.1 400 ") and b"ended before the length" in answer
     assert _Upstream.seen == []
+
+
+def test_an_expectation_is_answered_here_and_not_passed_on(proxy) -> None:
+    """A client that asks before it sends a large body (curl does) is told to continue by the sidecar. The upstream
+    then gets the body with the request, so it is not asked the question that is already answered: one that refuses
+    it would refuse a body that is on its way."""
+    port, _ = proxy
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n"
+        raw.sendall(head % len(REQUEST))
+        assert raw.recv(65536).startswith(b"HTTP/1.1 100 Continue\r\n")
+        raw.sendall(REQUEST)
+        assert raw.recv(65536).startswith(b"HTTP/1.1 200 ")
+    headers, sent = _Upstream.seen[-1][2:]
+    assert "expect" not in headers and sent == REQUEST
+
+
+def test_a_header_that_the_request_repeats_keeps_all_its_values(proxy) -> None:
+    """Two lines of one name are one field with two values (RFC 9110, 5.3): the upstream gets both, not the last."""
+    port, _ = proxy
+    extra = {"X-Beta": "one", "x-beta": "two", "Cookie": "a=1", "cookie": "b=2", "X-Once": "only"}
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.putrequest("POST", "/v1/chat/completions")
+        for name, value in [*extra.items(), ("Content-Length", str(len(REQUEST)))]:
+            connection.putheader(name, value)
+        connection.endheaders(REQUEST)
+        assert connection.getresponse().status == 200
+    finally:
+        connection.close()
+    headers = _Upstream.seen[-1][2]
+    assert (headers["x-beta"], headers["cookie"], headers["x-once"]) == ("one, two", "a=1; b=2", "only")
+
+
+def test_a_header_that_the_request_names_in_another_case_is_not_added_again() -> None:
+    """``extra_headers`` and the session header are for a request that names none: the request's own stays alone,
+    however it spells the name, and the upstream never gets two values to choose from."""
+    _Upstream.seen.clear()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    config = ServeConfig(
+        upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
+        session_header="X-Session-Id",
+        extra_headers={"X-Team": "default", "X-Added": "yes"},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(config, CaptureStore()))
+    for each in (upstream, server):
+        threading.Thread(target=each.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        assert call(port, "POST", "/_session", b'{"id": "declared"}')[0] == 200
+        own = {"x-session-id": "mine", "x-team": "ours", "Content-Type": "application/json"}
+        assert call(port, "POST", "/v1/chat/completions", REQUEST, own)[0] == 200
+        assert call(port, "POST", "/v1/chat/completions", REQUEST, {"Content-Type": "application/json"})[0] == 200
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+    first, second = (seen[2] for seen in _Upstream.seen[-2:])
+    assert (first["x-session-id"], first["x-team"], first["x-added"]) == ("mine", "ours", "yes")
+    assert (second["x-session-id"], second["x-team"], second["x-added"]) == ("declared", "default", "yes")
