@@ -39,9 +39,11 @@ def sync_skill(
 ) -> tuple[str, bool]:
     """Fetch and write the skill to ``out``; returns (version, changed)."""
     text, version = fetch_skill(url, scenario, token, timeout_s=timeout_s)
-    # Compared as bytes: a file at ``out`` that is not UTF-8 is another text, not an error.
-    if out.is_file() and out.read_bytes() == text.encode("utf-8"):
-        return version, False
+    try:
+        if out.exists() and out.read_text(encoding="utf-8") == text:
+            return version, False
+    except UnicodeDecodeError:  # a file at ``out`` that is not UTF-8 is another text, not an error
+        pass
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
     return version, True
