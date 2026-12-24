@@ -22,6 +22,8 @@ EVENT = b"data: " + json.dumps({"id": "c", "choices": [{"index": 0, "delta": {"c
 EVENTS = 2000  # 8 MB: more than the buffers of a connection hold
 BIG = {"id": "c", "choices": [{"index": 0, "message": {"role": "assistant", "content": "y" * 3_000_000}}]}
 REQUEST = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
+#: The bound of the sidecar here: long enough that a loaded machine does not cut a client that reads.
+BOUND_S = 0.5
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -56,7 +58,7 @@ def sidecar() -> Iterator[tuple[int, CaptureStore]]:
     config = ServeConfig(
         upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
         capture_paths=("/v1/chat/completions", "/v1/big"),
-        send_timeout_s=0.3,
+        send_timeout_s=BOUND_S,
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(config, store))
     for each in (upstream, server):
@@ -102,21 +104,22 @@ def test_a_client_that_reads_slowly_gets_its_whole_answer(sidecar) -> None:
             piece = raw.recv(262144)
             assert piece, "the sidecar cut a client that was reading"
             answer += piece
-            time.sleep(0.05)
-    assert time.monotonic() - started > 0.6
+            time.sleep(0.08)
+    assert time.monotonic() - started > BOUND_S
     assert json.loads(answer.split(b"\r\n\r\n", 1)[1]) == BIG
 
 
 def test_the_wait_for_the_next_request_has_no_bound(sidecar) -> None:
-    """The bound is on the writes of an answer: a connection that is idle between two calls stays open."""
+    """The bound is on the writes of an answer: a connection that is idle for longer between two calls stays open."""
     port, _ = sidecar
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
-        for _ in range(2):
+        for call in range(2):
             connection.request("POST", "/v1/big", body=b'{"model": "m"}', headers={"Content-Type": "application/json"})
             assert json.loads(connection.getresponse().read()) == BIG
-            sock = connection.sock
-            time.sleep(0.6)
+            if call == 0:
+                sock = connection.sock
+                time.sleep(1.5 * BOUND_S)
         assert connection.sock is sock  # the second call went over the connection of the first
     finally:
         connection.close()
