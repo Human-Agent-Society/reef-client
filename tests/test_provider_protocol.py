@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from reef_client.provider_protocol import fold_stream, stream_events
+from reef_client.provider_protocol import StreamFold, fold_stream, stream_events
 from reef_client.serve import CaptureStore, ServeConfig, build_handler
 from reef_client.sse import SSEAccumulator
 
@@ -44,6 +46,93 @@ def test_reasoning_details_fragments_join_by_index() -> None:
     assert response["choices"][0]["message"]["reasoning_details"] == [
         {"index": 0, "type": "reasoning.text", "text": "think more", "signature": "s"}
     ]
+
+
+def token_chunk(token_id: int) -> dict[str, object]:
+    """One chunk of a reply with every field that adds up, and a reasoning detail that joins no other."""
+    delta = {
+        "reasoning_content": "word ",
+        "reasoning_details": [{"index": 0, "type": "reasoning.text", "text": "word "}, {"type": "reasoning.other"}],
+    }
+    return chunk(delta, token_ids=[token_id], logprobs={"content": [{"token": "word ", "logprob": -0.5}]})
+
+
+def test_a_response_and_the_events_stay_as_they_were_when_the_stream_goes_on() -> None:
+    events = [token_chunk(token_id) for token_id in range(3)]
+    sent = copy.deepcopy(events)
+    fold = StreamFold()
+    fold.add(events[0])
+    fold.add(events[1])
+    early = fold.response
+    kept = copy.deepcopy(early)
+
+    fold.add(events[2])
+
+    assert early == kept
+    assert events == sent
+    assert fold.response is not None
+    assert fold.response["choices"][0]["token_ids"] == [0, 1, 2]
+
+
+def test_the_citations_of_a_block_add_up_in_a_list_of_the_fold() -> None:
+    def block_delta(delta: dict[str, object]) -> dict[str, object]:
+        return {"type": "content_block_delta", "index": 0, "delta": delta}
+
+    for started in ([], None):
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "citations": started}},
+            block_delta({"type": "citations_delta", "citation": {"cited_text": "a"}}),
+            block_delta({"type": "citations_delta", "citations": [{"cited_text": "b"}]}),
+            block_delta({"type": "citations_delta", "citation": {"cited_text": "c"}}),
+        ]
+        sent = copy.deepcopy(events)
+        fold = StreamFold()
+        for event in events[:2]:
+            fold.add(event)
+        early = fold.response
+        for event in events[2:]:
+            fold.add(event)
+
+        assert early is not None and early["content"][0]["citations"] == [{"cited_text": "a"}]
+        assert events == sent
+        response = fold.response
+        assert response is not None
+        assert [citation["cited_text"] for citation in response["content"][0]["citations"]] == ["a", "b", "c"]
+
+
+def test_a_read_in_the_middle_of_a_tool_input_does_not_cut_it() -> None:
+    def input_delta(text: str) -> dict[str, object]:
+        return {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": text}}
+
+    tool = {"type": "tool_use", "id": "t1", "name": "read"}
+    fold = StreamFold()
+    fold.add({"type": "content_block_start", "index": 0, "content_block": {**tool, "input": {}}})
+    fold.add(input_delta('{"path":'))
+    early = fold.response
+    fold.add(input_delta(' "a"}'))
+    whole = fold.response
+    fold.add({"type": "content_block_stop", "index": 0})
+
+    assert early is not None and early["content"] == [{**tool, "partial_json": '{"path":'}]
+    assert whole is not None and whole["content"] == [{**tool, "input": {"path": "a"}}]
+    assert fold.response == whole
+
+
+def test_a_long_reply_folds_in_time_of_its_length() -> None:
+    chunk_count = 60_000
+    events = [token_chunk(token_id) for token_id in range(chunk_count)]
+    started = time.process_time()
+
+    response = fold_stream(events)
+
+    # About 0.3 seconds. A fold that copies or searches the reply so far at each chunk takes many times longer.
+    assert time.process_time() - started < 5
+    assert response is not None
+    choice = response["choices"][0]
+    assert choice["token_ids"] == list(range(chunk_count))
+    assert len(choice["logprobs"]["content"]) == chunk_count
+    assert choice["message"]["reasoning_content"] == "word " * chunk_count
+    assert choice["message"]["reasoning_details"][0]["text"] == "word " * chunk_count
 
 
 def test_the_receipt_is_read_from_the_last_event_of_each_dialect() -> None:
@@ -89,6 +178,57 @@ def test_a_responses_stream_without_a_terminal_event_keeps_its_finished_items_an
         "status": "in_progress",
         "output": [item, {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "partial"}]}],
     }
+
+
+OVERLOADED = {"type": "overloaded_error", "message": "busy"}
+
+
+def test_an_error_event_after_the_terminal_event_reaches_the_response_of_each_api() -> None:
+    chat = fold_stream([chunk({"role": "assistant", "content": "hi"}, finish_reason="stop"), {"error": OVERLOADED}])
+    message = fold_stream(
+        [
+            {"type": "message_start", "message": {"id": "m1", "type": "message", "role": "assistant", "content": []}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "error", "error": OVERLOADED},
+        ]
+    )
+    response = fold_stream(
+        [
+            {"type": "response.completed", "response": {"object": "response", "status": "completed", "error": None}},
+            {"type": "error", "code": "server_error", "message": "busy", "sequence_number": 3},
+        ]
+    )
+
+    assert chat is not None and chat["choices"][0]["finish_reason"] == "stop" and chat["error"] == OVERLOADED
+    assert message is not None and message["stop_reason"] == "end_turn" and message["error"] == OVERLOADED
+    assert response is not None and response["status"] == "completed"
+    assert response["error"] == {"code": "server_error", "message": "busy", "sequence_number": 3}
+
+
+def test_a_chat_error_chunk_keeps_its_choices_and_usage() -> None:
+    # OpenRouter ends a stream that fails midway with a chunk that has both an error and a choice.
+    response = fold_stream(
+        [
+            chunk({"role": "assistant", "content": "hi"}),
+            {**chunk({"content": ""}, finish_reason="error"), "error": OVERLOADED, "usage": {"prompt_tokens": 3}},
+        ]
+    )
+
+    assert response is not None and response["error"] == OVERLOADED and response["usage"] == {"prompt_tokens": 3}
+    assert response["choices"][0]["message"]["content"] == "hi"
+    assert response["choices"][0]["finish_reason"] == "error"
+
+
+def test_a_stream_without_an_error_event_has_no_error() -> None:
+    response = fold_stream([chunk({"role": "assistant", "content": "hi"}, finish_reason="stop")])
+
+    assert response is not None and "error" not in response
+
+
+def test_an_error_chunk_alone_is_the_response() -> None:
+    assert fold_stream([{"error": OVERLOADED}]) == {"error": OVERLOADED}
 
 
 def test_stream_events_stops_at_done() -> None:
