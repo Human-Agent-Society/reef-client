@@ -318,3 +318,33 @@ def test_an_answer_that_is_not_json_is_a_refusal_and_a_wait_goes_on() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_skill_is_written_once_and_over_a_file_that_is_not_its_text(tmp_path) -> None:
+    from reef_client import sync_skill
+
+    class Harness(BaseHTTPRequestHandler):
+        def log_message(self, *_args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            body = json.dumps({"artifact_version": "v3", "files": {"skills/SKILL.md": "# Skill\nBe brief. \u00e9\n"}})
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body.encode())))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Harness)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    out = tmp_path / "skills" / "SKILL.md"
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        assert sync_skill(url, "s", out) == ("v3", True)
+        assert out.read_text(encoding="utf-8") == "# Skill\nBe brief. \u00e9\n"
+        assert sync_skill(url, "s", out) == ("v3", False)
+        # A file that is not UTF-8 is another text: it is written over, where it raised ``UnicodeDecodeError``.
+        out.write_bytes(b"\xff\xfe old")
+        assert sync_skill(url, "s", out) == ("v3", True) and sync_skill(url, "s", out) == ("v3", False)
+    finally:
+        server.shutdown()
+        server.server_close()

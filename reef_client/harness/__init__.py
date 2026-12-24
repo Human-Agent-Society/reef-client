@@ -36,7 +36,10 @@ the install stands, and ``disconnect`` removes it and the agent command it added
 
 The client knows no adapter: the head, in the client form, carries the files,
 the command and the templates of the files that sync. The token comes from
-``REEF_TOKEN`` on ``connect``, and the install keeps it.
+``REEF_TOKEN`` on ``connect``, and the install keeps it. ``connect`` on a machine
+that is set up installs the head anew; it refuses while the install holds
+changes that no sync has sent, which it would write over: ``sync`` sends
+them and ``sync --discard`` drops them.
 """
 
 from __future__ import annotations
