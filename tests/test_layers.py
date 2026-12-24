@@ -121,3 +121,13 @@ def test_every_module_is_in_the_built_package() -> None:
         path.parent.relative_to(PACKAGE.parent).as_posix().replace("/", ".") for path in PACKAGE.rglob("__init__.py")
     }
     assert {name.strip().strip('"') for name in listed.split(",")} == packages
+
+
+def test_the_package_declares_no_requirement_of_any_kind() -> None:
+    """Zero dependencies is a hard rule, and an extra counts: it is a ``Requires-Dist`` line of the built package,
+    which Reef's packaging check refuses. What the checks of this repository need is a dependency group."""
+    tomllib = pytest.importorskip("tomllib")  # Python 3.11 or later
+
+    project = tomllib.loads((PACKAGE.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["dependencies"] == []
+    assert "optional-dependencies" not in project

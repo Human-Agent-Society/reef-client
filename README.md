@@ -92,7 +92,7 @@ For development:
 
 ```bash
 git clone https://github.com/Human-Agent-Society/reef-client && cd reef-client
-pip install -e ".[dev]"
+uv pip install -e . --group dev  # or pip 25.1 or later: pip install -e . --group dev
 ruff check . && ruff format --check reef_client && mypy && pytest
 ```
 
