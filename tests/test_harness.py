@@ -8,6 +8,8 @@ import json
 import os
 import re
 import threading
+import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -565,3 +567,71 @@ def test_a_question_that_gets_no_answer_and_a_ctrl_c_end_the_command_without_a_t
     with pytest.raises(SystemExit) as stopped:
         main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "s")])
     assert stopped.value.code == 130
+
+
+@pytest.fixture
+def running(tmp_path: Path, monkeypatch, split_reef) -> Iterator[tuple[HarnessInstall, FakeService, Path]]:
+    """An install whose agent is a script that writes its arguments and its key, then does what ``AGENT_DOES``
+    says; the install, the harness service and the file that the agent writes."""
+    control, harness = split_reef
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    seen = tmp_path / "seen"
+    agent = bin_dir / "claude"
+    agent.write_text(f'#!/bin/sh\necho "$@ key=$AGENT_KEY" > {seen}\neval "$AGENT_DOES"\n')
+    agent.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    run = {"binary": "claude", "args": ["--settings", "x"], "env": {"AGENT_KEY": f"k-{TOKEN_PLACEHOLDER}"}}
+    harness.answers["GET", "/reef/harness"] = {**HEAD, "run": run}
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token="secret", harness_url=harness.url)
+    install.connect()
+    yield install, harness, seen
+
+
+def test_a_run_starts_the_agent_on_the_layer_and_gives_its_status(running, monkeypatch, capfd) -> None:
+    install, harness, seen = running
+    monkeypatch.setenv("AGENT_DOES", "exit 7")
+    assert HarnessInstall.open(install.directory).run(["--print", "hello"]) == 7
+    # The layer's arguments, then the person's; the layer's variables with the client's token in the placeholder.
+    assert seen.read_text() == "--settings x --print hello key=k-secret\n"
+    assert "artifact r1 is installed and is the head" in capfd.readouterr().err
+    assert ("POST", "/reef/harness/import") not in harness.requests
+
+
+def test_an_agent_that_a_signal_ended_has_the_status_of_a_shell(running, monkeypatch) -> None:
+    install, _, _ = running
+    monkeypatch.setenv("AGENT_DOES", "kill -TERM $$")
+    assert HarnessInstall.open(install.directory).run([]) == 128 + 15
+
+
+def test_a_run_sends_what_the_session_changed_and_the_next_run_says_so(running, monkeypatch, capfd) -> None:
+    install, harness, _ = running
+    sent = {"changed": True, "merged": False, "artifact_id": "r2", "parent_artifact_id": "r1"}
+    harness.answers["POST", "/reef/harness/import"] = sent
+    monkeypatch.setenv("AGENT_DOES", f"echo learned > {install.directory}/claude/CLAUDE.md")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    assert HarnessInstall.open(install.directory).run([]) == 0
+    assert "sending claude/CLAUDE.md to Reef in the background" in capfd.readouterr().err
+    # The send runs in a process of its own: the terminal is back before Reef has the change.
+    deadline = time.monotonic() + 20
+    while ("POST", "/reef/harness/import") not in harness.requests and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert ("POST", "/reef/harness/import") in harness.requests
+    log = install.directory / ".reef-sync.log"
+    while "sent claude/CLAUDE.md" not in (log.read_text() if log.is_file() else "") and time.monotonic() < deadline:
+        time.sleep(0.05)
+    monkeypatch.setenv("AGENT_DOES", "true")
+    harness.answers["GET", "/reef/harness"] = {**harness.answers["GET", "/reef/harness"], "artifact_id": "r2"}
+    assert HarnessInstall.open(install.directory).run([]) == 0
+    assert "after the last session: sent claude/CLAUDE.md as artifact r2" in capfd.readouterr().err
+
+
+def test_a_run_starts_the_agent_when_reef_does_not_answer(running, monkeypatch, capfd) -> None:
+    """A sync that cannot finish keeps the files, and the agent runs on them: Reef being down stops no session."""
+    install, harness, seen = running
+    harness.close()
+    monkeypatch.setenv("AGENT_DOES", "true")
+    assert HarnessInstall.open(install.directory, timeout_s=1.0).run([]) == 0
+    assert seen.read_text() == "--settings x key=k-secret\n"
+    assert "kept your files on artifact r1: Reef did not answer" in capfd.readouterr().err
