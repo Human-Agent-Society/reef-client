@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import SplitResult, urlsplit
 
-from reef_client.headers import SCENARIO
+from reef_client.headers import SCENARIO, USER_AGENT
 
 #: Reef's record import routes refuse a larger request body (1 MiB before Reef PR #846).
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
@@ -193,7 +193,7 @@ def import_records_file(
         offset, count = saved_progress(progress_path, identity, initial_stat.st_size)
         source.seek(offset)
         save_progress(progress_path, {**identity, "offset": offset, "count": count})
-        headers = {SCENARIO: scenario, "Content-Type": "application/json"}
+        headers = {SCENARIO: scenario, "Content-Type": "application/json", "User-Agent": USER_AGENT}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         connection_type = http.client.HTTPSConnection if destination.scheme == "https" else http.client.HTTPConnection

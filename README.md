@@ -21,6 +21,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   [`headers.py`](reef_client/headers.py) names Reef's own headers once.
   Importing the package loads no network module: `urllib.request` comes in
   with the first call that is sent.
+  Each request names the package as its `User-Agent`
+  (`reef-client/<version> Python/<x.y>`, `reef_client.__version__`), since a
+  service in front of a Reef can refuse the default one of `urllib`.
 - [`harness/`](reef_client/harness) syncs an agent's harness with Reef
   (`reef-client harness connect|run|sync|status|disconnect`): it runs the
   agent with the artifact Reef serves as a layer over the person's own
