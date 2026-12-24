@@ -20,7 +20,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   that every client module sends in [`_http.py`](reef_client/_http.py).
   [`headers.py`](reef_client/headers.py) names Reef's own headers once.
   Importing the package loads no network module: `urllib.request` comes in
-  with the first call that is sent.
+  with the first call that is sent. The package gives its own names when they
+  are asked for, so importing one module, such as `reef_client.verifier`, loads
+  that module and not the client.
   Each request names the package as its `User-Agent`
   (`reef-client/<version> Python/<x.y>`, `reef_client.__version__`), since a
   service in front of a Reef can refuse the default one of `urllib`.
