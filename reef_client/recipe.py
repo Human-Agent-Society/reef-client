@@ -37,11 +37,26 @@ from typing import Any, TypeVar
 
 from reef_client._http import bearer, json_answer, quote, send, with_query
 from reef_client.errors import ReefClientError
-from reef_client.task_archive import (
-    directory_entry,
-    pack_tasks,
-    unpack_task,
-)
+
+#: False when the program runs; a type checker reads the block below it as true.
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from reef_client.task_archive import directory_entry, pack_tasks, unpack_task
+
+#: The names of ``reef_client.task_archive`` that this module gives, as it did when the archive code was here.
+_ARCHIVE_NAMES = ("directory_entry", "pack_tasks", "unpack_task")
+
+
+def __getattr__(name: str) -> object:
+    """Load ``reef_client.task_archive`` when one of its names is first asked for: it brings in ``tarfile``,
+    ``gzip``, ``shutil`` and ``tempfile``, which a script that registers and downloads no task never uses."""
+    if name not in _ARCHIVE_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from reef_client.task_archive import directory_entry, pack_tasks, unpack_task
+
+    globals().update(directory_entry=directory_entry, pack_tasks=pack_tasks, unpack_task=unpack_task)
+    return globals()[name]
+
 
 #: Where Harbor reads the verdict of the tests.
 VERIFIER_LOGS = Path("/logs/verifier")
@@ -481,6 +496,8 @@ class Reef:
             raise ValueError("directories and tasks are lists")
         body: dict[str, Any] = {"key": key}
         if directories is not None:
+            from reef_client.task_archive import pack_tasks
+
             body["archive"] = base64.b64encode(pack_tasks(directories)).decode("ascii")
         if tasks is not None:
             body["tasks"] = list(tasks)
@@ -505,6 +522,8 @@ class Reef:
         and return that directory. ``src`` reads the tasks that the run made and those that the scenario only trains
         on; the tests read each task that the scenario uses. ``target`` is made when it does not exist;
         ``FileExistsError`` when it holds the task's name already."""
+        from reef_client.task_archive import unpack_task
+
         return unpack_task(self.fetch("GET", f"/tasks/{quote(item_id)}/archive"), Path(target))
 
     def train(
