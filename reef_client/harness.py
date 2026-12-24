@@ -54,6 +54,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -78,7 +79,7 @@ SYNC_LOG = ".reef-sync.log"
 #: The lines around what ``connect`` adds to the shell's startup file, so ``disconnect`` finds it again.
 PROFILE_BLOCK = ("# >>> reef-client >>>", "# <<< reef-client <<<")
 #: The line of an agent command that names the scenario it runs.
-COMMAND_SCENARIO = re.compile(r"^# reef-client scenario: (.+)$", re.M)
+COMMAND_SCENARIO = re.compile(r"^# reef-client scenario: (.+)$", re.MULTILINE)
 
 
 class HarnessSyncError(RuntimeError):
@@ -136,17 +137,53 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def read_tree(directory: Path, pattern: re.Pattern[str]) -> dict[str, str]:
-    """The harness files under ``directory``, by render path: each file whose relative path matches ``pattern``."""
+def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
+    """The harness files under ``directory``, by render path: each file whose relative path matches one of
+    ``templates``, as ``file_pattern`` reads them.
+
+    Only the directories that a template names are listed, so the cost follows the harness files and not what else
+    the directory holds, such as an agent's sessions or its packages. A link is never followed, to a file or to a
+    directory: what it names is outside the install. A file that is not UTF-8 text is no harness file.
+    """
+    pattern = file_pattern(templates)
+    found: set[Path] = set()
+    for template in templates:
+        found.update(template_matches(directory, template.split("/")))
     files: dict[str, str] = {}
-    for path in sorted(directory.rglob("*")):
+    for path in sorted(found):
         relative = path.relative_to(directory).as_posix()
-        if path.is_file() and not path.is_symlink() and pattern.fullmatch(relative):
+        if pattern.fullmatch(relative):
             try:
                 files[relative] = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
     return files
+
+
+def template_matches(directory: Path, segments: Sequence[str]) -> Iterator[Path]:
+    """The regular files below ``directory`` whose path matches ``segments``, the path segments of a template; no
+    path that goes through a link.
+
+    Each segment is matched against the names that its directory lists, so a name matches in its own case on any
+    filesystem, and a segment that is empty, ``.`` or ``..`` matches nothing: no template reads outside
+    ``directory``.
+    """
+    segment, rest = segments[0], segments[1:]
+    if segment in ("", ".", ".."):
+        return
+    names = file_pattern([segment])
+    try:
+        entries = [entry for entry in directory.iterdir() if names.fullmatch(entry.name)]
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        if not rest:
+            if entry.is_file():
+                yield entry
+        elif entry.is_dir():
+            yield from template_matches(entry, rest)
 
 
 @contextlib.contextmanager
@@ -335,11 +372,18 @@ class HarnessInstall:
         """The address of the harness routes: ``harness_url``, or the Reef URL for an install from an older client."""
         return self.record.get("harness_url") or self.record["reef_url"]
 
-    def changed(self) -> list[str]:
-        """The harness files of the install that differ from the installed artifact: changed, added or removed."""
+    def synced(self) -> dict[str, str]:
+        """The harness files of the install as they are now, by render path (``synced_files``)."""
+        return synced_files(self.directory, self.record["synced"])
+
+    def changed(self, files: Mapping[str, str] | None = None) -> list[str]:
+        """The harness files of the install that differ from the installed artifact: changed, added or removed.
+
+        ``files`` is what ``synced`` read, for a caller that needs the files too; by default they are read here.
+        """
         pattern = file_pattern(self.record["synced"])
         installed = {path: checksum for path, checksum in self.record["files"].items() if pattern.fullmatch(path)}
-        current = {path: digest(text) for path, text in read_tree(self.directory, pattern).items()}
+        current = {path: digest(text) for path, text in (self.synced() if files is None else files).items()}
         return sorted(path for path in installed.keys() | current.keys() if installed.get(path) != current.get(path))
 
     # -- the routes ------------------------------------------------------------------------------------------------
@@ -478,10 +522,19 @@ class HarnessInstall:
         return sorted([*removed, *written])
 
     def save(self) -> None:
-        """Write the record, readable by this user alone: it holds the token."""
+        """Write the record, readable by this user alone from its first byte: it holds the token. The record is
+        replaced whole, so a write that stops leaves the record before it."""
         record = self.directory / INSTALL_FILE
-        record.write_text(json.dumps(self.record, indent=2) + "\n", encoding="utf-8")
-        record.chmod(0o600)
+        # mkstemp makes a file of its own, with mode 0600: two processes that save at once never share one.
+        descriptor, temporary = tempfile.mkstemp(prefix=f"{INSTALL_FILE}.", suffix=".tmp", dir=self.directory)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                file.write(json.dumps(self.record, indent=2) + "\n")
+            os.replace(temporary, record)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
 
     def agent(self) -> str:
         """The agent's own executable, never this client's command of the same name, which would run Reef again;
@@ -546,10 +599,10 @@ class HarnessInstall:
         nothing and installs the head over the changes; HarnessSyncError while a session runs.
         """
         previous = self.installed_id
-        changed = [] if discard else self.changed()
+        files = {} if discard else self.synced()
+        changed = [] if discard else self.changed(files)
         lines = []
         if changed:
-            files = read_tree(self.directory, file_pattern(self.record["synced"]))
             answer = self.import_files(files)
             if answer["changed"]:
                 onto = f", merged onto artifact {answer['parent_artifact_id']}" if answer["merged"] else ""

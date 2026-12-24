@@ -1,0 +1,223 @@
+"""Serve mode answers a request that it cannot read, and relays one that an upstream answers badly.
+
+A sidecar sits between an agent and its model for hours: a request that it refuses gets a status, never a dropped
+connection, and an upstream that stops in the middle of its stream ends the agent's stream with an error event.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler, end_to_end_headers
+
+COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
+
+
+class _Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen: list[tuple[str, str, dict[str, str], bytes]] = []
+
+    def log_message(self, *_args):
+        pass
+
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        _Upstream.seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+        if self.path == "/v1/cut":
+            # A stream that ends inside a chunk: the head, one whole event, then half of a chunk and a close.
+            event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"%X\r\n%b\r\n" % (len(event), event) + b"FF\r\ndata: {")
+            self.wfile.flush()
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        payload = json.dumps(COMPLETION).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_POST = do_DELETE = do_PUT = do_GET = answer
+
+
+@pytest.fixture
+def proxy() -> Iterator[tuple[int, CaptureStore]]:
+    _Upstream.seen.clear()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    store = CaptureStore()
+    config = ServeConfig(
+        upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
+        listen_port=0,
+        capture_paths=("/v1/chat/completions", "/v1/cut"),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(config, store))
+    for each in (upstream, server):
+        threading.Thread(target=each.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        yield server.server_address[1], store
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+
+
+def call(port: int, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1, 2]", b"\xff\xfe"])
+def test_a_control_request_with_a_bad_body_is_a_400_and_the_server_lives(proxy, body: bytes) -> None:
+    port, _ = proxy
+    for path in ("/_session", "/_sessions"):
+        status, answer = call(port, "POST", path, body)
+        assert status == 400 and "JSON object" in json.loads(answer)["error"]["message"]
+    assert call(port, "POST", "/_sessions", b'{"id": "s1"}')[0] == 200
+
+
+def test_a_content_length_that_is_no_number_is_a_400(proxy) -> None:
+    port, _ = proxy
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: many\r\n\r\n")
+        assert raw.recv(65536).startswith(b"HTTP/1.1 400 ")
+
+
+def test_a_chunked_request_is_refused_and_not_forwarded_without_its_body(proxy) -> None:
+    port, _ = proxy
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+        raw.sendall(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+        )
+        assert raw.recv(65536).startswith(b"HTTP/1.1 411 ")
+    assert _Upstream.seen == []
+
+
+def test_a_json_body_that_is_no_object_is_forwarded_as_it_is(proxy) -> None:
+    port, store = proxy
+    status, answer = call(port, "POST", "/v1/chat/completions", b"[1, 2]", {"Content-Type": "application/json"})
+    assert (status, json.loads(answer)) == (200, COMPLETION)
+    assert _Upstream.seen[-1][3] == b"[1, 2]"
+    # No request object, so no turn.
+    assert len(store) == 0
+
+
+def test_the_upstream_is_asked_for_no_compression_and_gets_no_header_of_the_connection(proxy) -> None:
+    port, store = proxy
+    headers = {
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive, X-Hop",
+        "X-Hop": "this connection only",
+        "Trailer": "X-Checksum",
+        "X-Kept": "yes",
+    }
+    assert call(port, "POST", "/v1/chat/completions", b'{"messages": []}', headers)[0] == 200
+    sent = _Upstream.seen[-1][2]
+    # The relay reads the answer to capture it: a compressed one would be a capture without a response.
+    assert sent["accept-encoding"] == "identity"
+    assert "x-hop" not in sent and "trailer" not in sent
+    assert sent["x-kept"] == "yes"
+    assert store.snapshot()[0]["response"] == COMPLETION
+
+
+def test_end_to_end_headers_drop_what_the_connection_header_lists() -> None:
+    headers = [
+        ("Connection", "close, X-One"),
+        ("connection", "x-two"),
+        ("X-One", "1"),
+        ("X-Two", "2"),
+        ("X-Three", "3"),
+    ]
+    assert end_to_end_headers(headers) == [("X-Three", "3")]
+    assert end_to_end_headers([("Content-Type", "a"), ("Keep-Alive", "1"), ("Trailer", "t")]) == [
+        ("Content-Type", "a")
+    ]
+
+
+def test_every_method_is_forwarded_and_a_control_path_takes_a_query(proxy) -> None:
+    port, _ = proxy
+    for method in ("DELETE", "PUT", "GET"):
+        assert call(port, method, "/v1/files/f1")[0] == 200
+        assert _Upstream.seen[-1][:2] == (method, "/v1/files/f1")
+    status, answer = call(port, "GET", "/_captures?since=0")
+    assert (status, json.loads(answer)) == (200, {"turns": []})
+    # A control path answers only its own methods, and any other path is the upstream's, also one that starts alike.
+    assert call(port, "PUT", "/_captures")[0] == 404
+    assert call(port, "DELETE", "/_sessions/nobody")[0] == 404
+    assert call(port, "GET", "/_health")[0] == 200
+    assert _Upstream.seen[-1][:2] == ("GET", "/_health")
+
+
+def test_an_upstream_that_stops_in_its_stream_ends_the_clients_stream_with_an_error_event(proxy) -> None:
+    port, store = proxy
+    for stream in (True, False):
+        request = json.dumps({"messages": [], "stream": stream}).encode()
+        status, answer = call(port, "POST", "/v1/cut", request, {"Content-Type": "application/json"})
+        # The body is whole chunked encoding: the event that arrived, then the error, then the last chunk.
+        assert status == 200
+        assert b'"content": "par"' in answer
+        assert b"reef_client_serve" in answer and b"stopped in its stream" in answer
+    # A reply that stopped is no turn: the harness never reads half an answer as a whole one.
+    assert len(store) == 0
+    # The server answers the next call.
+    assert call(port, "POST", "/v1/chat/completions", b'{"messages": []}')[0] == 200
+
+
+def test_a_snapshot_copies_each_turn_and_a_capture_does_not_wait_for_it() -> None:
+    store = CaptureStore(limit=2)
+    for index in range(3):
+        store.add(CapturedTurn(f"s{index % 2}", "/v1/chat/completions", 200, {"n": index}, None, None, False, 0.1))
+    turns = store.snapshot()
+    assert [turn["request"] for turn in turns] == [{"n": 1}, {"n": 2}]
+    assert list(turns[0]) == [
+        "session_id",
+        "path",
+        "status",
+        "request",
+        "response",
+        "receipt",
+        "client_stream",
+        "duration_s",
+        "at",
+    ]
+    turns[0]["status"] = 500
+    assert store.snapshot()[0]["status"] == 200
+    assert [turn["request"] for turn in store.snapshot("s0")] == [{"n": 2}]
+    assert json.loads(json.dumps(turns))[1]["session_id"] == "s0"
+
+
+def test_an_override_of_accept_encoding_is_the_only_one_the_upstream_gets() -> None:
+    _Upstream.seen.clear()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+    config = ServeConfig(
+        upstream=f"http://127.0.0.1:{upstream.server_address[1]}",
+        listen_port=0,
+        override_headers={"accept-encoding": "br", "Authorization": "Bearer owner"},
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(config, CaptureStore()))
+    for each in (upstream, server):
+        threading.Thread(target=each.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        headers = {"Accept-Encoding": "gzip", "authorization": "Bearer agent"}
+        assert call(server.server_address[1], "POST", "/v1/chat/completions", b"{}", headers)[0] == 200
+    finally:
+        server.shutdown()
+        upstream.shutdown()
+    sent = _Upstream.seen[-1][2]
+    assert (sent["accept-encoding"], sent["authorization"]) == ("br", "Bearer owner")

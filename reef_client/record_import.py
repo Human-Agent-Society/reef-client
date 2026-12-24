@@ -20,9 +20,7 @@ from urllib.parse import urlsplit
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
 
 
-def record_batches(
-    source: BinaryIO, *, batch_size: int, max_bytes: int
-) -> Iterator[tuple[bytes, int, int]]:
+def record_batches(source: BinaryIO, *, batch_size: int, max_bytes: int) -> Iterator[tuple[bytes, int, int]]:
     """Yield encoded requests, end byte offsets and record counts, with at most one record of look-ahead."""
     prefix, suffix = b'{"records":[', b"]}"
     records: list[bytes] = []
@@ -30,9 +28,7 @@ def record_batches(
     end_offset = source.tell()
     while line := source.readline(max_bytes + 1):
         if len(line) > max_bytes:
-            raise ValueError(
-                f"JSONL record at byte {end_offset} exceeds the batch byte limit"
-            )
+            raise ValueError(f"JSONL record at byte {end_offset} exceeds the batch byte limit")
         if not line.strip():
             end_offset = source.tell()
             continue
@@ -42,17 +38,11 @@ def record_batches(
             raise ValueError(f"invalid JSONL record at byte {end_offset}") from exc
         if not isinstance(record, dict):
             raise ValueError(f"JSONL record at byte {end_offset} must be an object")
-        encoded = json.dumps(
-            record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode("utf-8")
+        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         if len(prefix) + len(encoded) + len(suffix) > max_bytes:
-            raise ValueError(
-                f"JSONL record at byte {end_offset} exceeds the batch byte limit"
-            )
+            raise ValueError(f"JSONL record at byte {end_offset} exceeds the batch byte limit")
         extra_bytes = len(encoded) + bool(records)
-        if records and (
-            len(records) == batch_size or body_bytes + extra_bytes > max_bytes
-        ):
+        if records and (len(records) == batch_size or body_bytes + extra_bytes > max_bytes):
             yield prefix + b",".join(records) + suffix, end_offset, len(records)
             records = []
             body_bytes = len(prefix) + len(suffix)
@@ -90,17 +80,10 @@ def upload_batch(
             if response.status == 200:
                 result = json.loads(response_body)
                 if not isinstance(result, dict) or result.get("records") != expected:
-                    raise ValueError(
-                        "batch response did not acknowledge the submitted records"
-                    )
+                    raise ValueError("batch response did not acknowledge the submitted records")
                 return
-            if (
-                response.status not in (408, 429, 500, 502, 503, 504)
-                or attempt == max_retries
-            ):
-                raise ValueError(
-                    f"batch rejected with HTTP {response.status}; import progress was not advanced"
-                )
+            if response.status not in (408, 429, 500, 502, 503, 504) or attempt == max_retries:
+                raise ValueError(f"batch rejected with HTTP {response.status}; import progress was not advanced")
             retry_after = response.getheader("Retry-After", "")
             if retry_after.isdecimal():
                 delay_seconds = min(int(retry_after), 60)
@@ -142,30 +125,17 @@ def import_records_file(
     destination = urlsplit(url)
     if destination.scheme not in ("http", "https") or not destination.hostname:
         raise ValueError("url must be an HTTP(S) Reef base URL")
-    if (
-        destination.username
-        or destination.password
-        or destination.query
-        or destination.fragment
-    ):
-        raise ValueError(
-            "url must not contain credentials, a query or a fragment; use REEF_TOKEN"
-        )
+    if destination.username or destination.password or destination.query or destination.fragment:
+        raise ValueError("url must not contain credentials, a query or a fragment; use REEF_TOKEN")
     scenario = scenario.strip()
     if not scenario:
         raise ValueError("scenario must not be empty")
-    if (
-        not 1 <= batch_size <= 1000
-        or not 128 <= max_batch_bytes < MAX_REQUEST_BYTES
-        or max_retries < 0
-    ):
+    if not 1 <= batch_size <= 1000 or not 128 <= max_batch_bytes < MAX_REQUEST_BYTES or max_retries < 0:
         raise ValueError(
             f"require batch-size 1..1000, max-batch-bytes 128..{MAX_REQUEST_BYTES - 1} and nonnegative retries"
         )
     source_path = source_path.resolve()
-    progress_path = (
-        progress_path or source_path.with_name(source_path.name + ".reef-import.json")
-    ).resolve()
+    progress_path = (progress_path or source_path.with_name(source_path.name + ".reef-import.json")).resolve()
     lock_path = progress_path.with_name(progress_path.name + ".lock")
     if source_path in (
         progress_path,
@@ -193,12 +163,8 @@ def import_records_file(
         offset = count = 0
         if progress_path.exists():
             state = json.loads(progress_path.read_text())
-            if not isinstance(state, dict) or any(
-                state.get(key) != value for key, value in identity.items()
-            ):
-                raise ValueError(
-                    "progress belongs to a different file, destination or scenario"
-                )
+            if not isinstance(state, dict) or any(state.get(key) != value for key, value in identity.items()):
+                raise ValueError("progress belongs to a different file, destination or scenario")
             saved_offset, saved_count = state.get("offset"), state.get("count")
             if (
                 type(saved_offset) is not int
@@ -213,14 +179,8 @@ def import_records_file(
         headers = {"x-reef-scenario": scenario, "Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        connection_type = (
-            http.client.HTTPSConnection
-            if destination.scheme == "https"
-            else http.client.HTTPConnection
-        )
-        with closing(
-            connection_type(destination.hostname, destination.port, timeout=60)
-        ) as connection:
+        connection_type = http.client.HTTPSConnection if destination.scheme == "https" else http.client.HTTPConnection
+        with closing(connection_type(destination.hostname, destination.port, timeout=60)) as connection:
             for body, end_offset, batch_count in record_batches(
                 source, batch_size=batch_size, max_bytes=max_batch_bytes
             ):
@@ -243,9 +203,7 @@ def import_records_file(
                     raise ValueError(f"import stopped at byte {offset}: {exc}") from exc
                 offset = end_offset
                 count += batch_count
-                save_progress(
-                    progress_path, {**identity, "offset": offset, "count": count}
-                )
+                save_progress(progress_path, {**identity, "offset": offset, "count": count})
                 print(
                     f"Acknowledged {count} records ({offset}/{initial_stat.st_size} bytes)",
                     file=sys.stderr,
@@ -255,9 +213,7 @@ def import_records_file(
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="reef-client import", description=__doc__)
-    parser.add_argument(
-        "file", type=Path, help="JSONL file containing one record envelope per line"
-    )
+    parser.add_argument("file", type=Path, help="JSONL file containing one record envelope per line")
     parser.add_argument("--url", help="Reef service base URL; else REEF_URL")
     parser.add_argument("--scenario", required=True)
     parser.add_argument(
@@ -285,6 +241,4 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
     except (OSError, ValueError, http.client.HTTPException) as exc:
         parser.exit(1, f"reef-client import: {exc}\n")
-    print(
-        f"Import complete: {count} records acknowledged. Training may still be running."
-    )
+    print(f"Import complete: {count} records acknowledged. Training may still be running.")

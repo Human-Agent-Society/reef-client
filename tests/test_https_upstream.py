@@ -19,7 +19,9 @@ from reef_client.serve import CaptureStore, ServeConfig, build_handler
 
 
 def _serve(upstream_url: str) -> ThreadingHTTPServer:
-    proxy = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(ServeConfig(upstream=upstream_url, listen_port=0), CaptureStore()))
+    proxy = ThreadingHTTPServer(
+        ("127.0.0.1", 0), build_handler(ServeConfig(upstream=upstream_url, listen_port=0), CaptureStore())
+    )
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     return proxy
 
@@ -37,7 +39,7 @@ def _post(port: int) -> bytes:
     while True:
         try:
             chunk = raw.recv(65536)
-        except socket.timeout:
+        except TimeoutError:
             break
         if not chunk:
             break

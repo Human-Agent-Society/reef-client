@@ -19,12 +19,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         harness_main(arguments[1:])
         return
+    if arguments and arguments[0] == "serve":
+        from reef_client.serve import main as serve_main
+
+        serve_main(arguments[1:])
+        return
     parser = argparse.ArgumentParser(prog="reef-client", description=__doc__)
     parser.add_argument(
         "command",
-        choices=("import", "harness"),
+        choices=("import", "harness", "serve"),
         help="import: upload a records JSONL file with resumable batches; "
-        "harness: sync an agent's harness with Reef and run the agent on its artifact",
+        "harness: sync an agent's harness with Reef and run the agent on its artifact; "
+        "serve: run the local proxy that agents use as their model endpoint",
     )
     parser.parse_args(arguments)
 
