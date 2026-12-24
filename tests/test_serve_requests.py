@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from reef_client.provider_protocol import stream_events
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler, end_to_end_headers
 
 COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
@@ -31,8 +32,9 @@ class _Upstream(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         _Upstream.seen.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}, body))
         if self.path == "/v1/cut":
-            # A stream that ends inside a chunk: the head, one whole event, then half of a chunk and a close.
-            event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\n'
+            # A stream that ends inside an event and inside a chunk: the head, one whole event and the start of the
+            # next in one chunk, then half of a chunk and a close.
+            event = b'data: {"id": "c1", "choices": [{"index": 0, "delta": {"content": "par"}}]}\n\ndata: {"id": "c1", "cho'
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -173,6 +175,11 @@ def test_an_upstream_that_stops_in_its_stream_ends_the_clients_stream_with_an_er
         assert status == 200
         assert b'"content": "par"' in answer
         assert b"reef_client_serve" in answer and b"stopped in its stream" in answer
+        # The error is an event of its own, after the event that the upstream left unfinished: a reader that skips
+        # the half event still reads the error.
+        events = list(stream_events([answer]))
+        assert [event.get("id") for event in events[:-1]] == ["c1"]
+        assert events[-1]["error"]["type"] == "reef_client_serve"
     # A reply that stopped is no turn: the harness never reads half an answer as a whole one.
     assert len(store) == 0
     # The server answers the next call.
@@ -221,3 +228,47 @@ def test_an_override_of_accept_encoding_is_the_only_one_the_upstream_gets() -> N
         upstream.shutdown()
     sent = _Upstream.seen[-1][2]
     assert (sent["accept-encoding"], sent["authorization"]) == ("br", "Bearer owner")
+
+
+def test_only_a_loopback_address_keeps_the_captures_on_this_machine() -> None:
+    from reef_client.serve import is_loopback
+
+    assert all(is_loopback(host) for host in ("127.0.0.1", "127.8.0.1", "::1", "localhost"))
+    assert not any(is_loopback(host) for host in ("0.0.0.0", "::", "10.0.0.5", "reef.example.com", ""))
+
+
+def test_a_stream_head_asks_a_proxy_in_between_not_to_hold_the_events(proxy) -> None:
+    port, _ = proxy
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("POST", "/v1/chat/completions", body=b'{"messages": [], "stream": true}')
+        response = connection.getresponse()
+        head = (
+            response.getheader("Content-Type"),
+            response.getheader("Cache-Control"),
+            response.getheader("X-Accel-Buffering"),
+        )
+        assert head == ("text/event-stream", "no-cache", "no")
+        assert response.read().rstrip().endswith(b"data: [DONE]")
+    finally:
+        connection.close()
+
+
+def test_an_answer_has_one_server_and_one_date_header(proxy) -> None:
+    port, _ = proxy
+    requests = (
+        ("POST", "/v1/chat/completions", b"{}"),
+        ("POST", "/v1/cut", b'{"stream": true}'),
+        ("GET", "/_captures", None),
+    )
+    for method, path, body in requests:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.request(method, path, body=body)
+            response = connection.getresponse()
+            response.read()
+            names = [name.lower() for name, _ in response.getheaders()]
+            # A relayed answer keeps the upstream's two, and an answer of the sidecar itself has its own.
+            assert (names.count("server"), names.count("date")) == (1, 1), path
+        finally:
+            connection.close()

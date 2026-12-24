@@ -26,7 +26,7 @@ jobs:
       - name: Install
         run: |
           uv venv --python 3.12
-          uv pip install -e ".[dev]"
+          uv pip install -e . --group dev
       - name: Lint
         run: |
           .venv/bin/ruff check .

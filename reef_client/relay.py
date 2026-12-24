@@ -40,8 +40,9 @@ HOP_BY_HOP = frozenset(
 _HOP_BY_HOP = HOP_BY_HOP  # the name before 0.20
 
 RECEIPT_HEADER = "x-reef-agent-record-id"
-#: The head of a Server-Sent Events response that the relay writes itself.
-SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"))
+#: The head of a Server-Sent Events response that the relay writes itself. ``X-Accel-Buffering`` asks an nginx
+#: between the relay and the agent to pass each event on as it arrives; other proxies ignore it.
+SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("X-Accel-Buffering", "no"))
 #: The chunk that ends a chunked body.
 LAST_CHUNK = b"0\r\n\r\n"
 #: What a failed connection to the upstream raises, on the request or while its answer is read.
@@ -106,8 +107,19 @@ class Relay:
         self.sse_head_sent = False
 
     def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
-        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one."""
-        self.client.send_response(status)
+        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one.
+
+        ``Server`` and ``Date`` are the upstream's when ``headers`` hold them, and this server's own otherwise: an
+        answer has one of each.
+        """
+        headers = list(headers)
+        given = {name.lower() for name, _ in headers}
+        self.client.log_request(status)
+        self.client.send_response_only(status)
+        if "server" not in given:
+            self.client.send_header("Server", self.client.version_string())
+        if "date" not in given:
+            self.client.send_header("Date", self.client.date_time_string())
         for name, value in headers:
             self.client.send_header(name, value)
         if length is None:
@@ -199,8 +211,9 @@ class Relay:
         """Send ``body`` to ``url`` with ``headers``, relay the answer to the client, and return the exchange.
 
         ``url`` is the whole address of the upstream route, with its path and query. ``client_stream`` says that the
-        client asked for a stream, and ``include_usage`` that it asked for the usage in it; both matter only when
-        the upstream answers a buffered completion to such a client, which then gets it as a stream.
+        client asked for a stream, and ``include_usage`` that it asked for the usage in it. With ``early_sse_head``
+        such a client has its SSE head before the upstream answers, so a buffered completion reaches it as the
+        events of a stream; without it, the client gets the upstream's own answer, buffered or streamed.
 
         ``on_exchange`` gets the exchange of an upstream that answered, before the client gets the end of the
         answer: the whole body of a buffered answer, or the last chunk of a stream. So a client that acts on its
@@ -249,6 +262,9 @@ class Relay:
         started: float,
         on_exchange: Callable[[Exchange], None] | None,
     ) -> Exchange:
+        """Relay the upstream's ``response`` to the client and return the exchange: the second half of ``forward``,
+        which has sent the early SSE head when the client is to get one. ``client_stream`` decides nothing here,
+        since that head says it all; it stays for the callers that pass it."""
         response_headers = {key.lower(): value for key, value in response.getheaders()}
         receipt = response_headers.get(RECEIPT_HEADER)
 
@@ -294,19 +310,11 @@ class Relay:
                 self.write_synthesized(completion, include_usage, receipt)
             return exchange
 
-        if not client_stream or response.status >= 400 or not self.early_sse_head:
-            # Buffered relay; upstream errors keep their status verbatim.
-            self.send_head(response.status, end_to_end_headers(response.getheaders()), length=len(payload))
-            self.write(payload)
-            return exchange
-
-        # The client asked for a stream but the upstream answered a
-        # buffered completion (force_non_stream): re-synthesize SSE.
-        if not isinstance(completion, dict):
-            self.reply_error(502, "reef-client serve: upstream returned non-JSON for a streaming request")
-            return exchange
-        self.send_head(200, SSE_HEAD)
-        self.write_synthesized(completion, include_usage, receipt)
+        # No head went out early, so the client gets the upstream's own status and body: a refusal keeps its status,
+        # and a client that asked for a stream without ``early_sse_head`` gets the buffered answer as the upstream
+        # wrote it.
+        self.send_head(response.status, end_to_end_headers(response.getheaders()), length=len(payload))
+        self.write(payload)
         return exchange
 
     def relay_stream(self, response: http.client.HTTPResponse) -> tuple[SSEAccumulator, str | None]:
@@ -323,6 +331,10 @@ class Relay:
                 chunk = response.read1(16384)
             except UPSTREAM_ERRORS as exc:
                 failure = f"reef-client serve: the upstream stopped in its stream: {exc!r}"
+                if accumulator.decoder.buffer:
+                    # The client has the start of an event: end it, so the error is an event of its own and not
+                    # more text of a line that no reader can parse.
+                    self.write_chunk(b"\n\n")
                 break
             if not chunk:
                 break

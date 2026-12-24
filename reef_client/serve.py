@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ipaddress
 import json
 import re
 import sys
@@ -369,6 +370,16 @@ def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequ
     return type("Handler", (ServeHandler,), {"state": state})
 
 
+def is_loopback(host: str) -> bool:
+    """Whether ``host``, the address that the server listens on, takes connections of this machine alone."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class ServeServer(ThreadingHTTPServer):
     """The server of serve mode. An agent harness opens many connections at once, and the default backlog of 5
     refuses the ones that arrive while the accept loop is busy."""
@@ -383,6 +394,14 @@ def run(config: ServeConfig, store: CaptureStore | None = None) -> None:
             f"reef-client serve listening on {config.listen_host}:{config.listen_port} -> {config.upstream}",
             flush=True,
         )
+        if not is_loopback(config.listen_host):
+            # The control endpoints take no credential, and the captures hold every prompt and reply.
+            print(
+                f"reef-client serve: {config.listen_host} is not a loopback address, so any host that reaches it "
+                "can read the captures and declare sessions",
+                file=sys.stderr,
+                flush=True,
+            )
         with contextlib.suppress(KeyboardInterrupt):
             server.serve_forever()
 

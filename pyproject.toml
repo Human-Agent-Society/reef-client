@@ -33,8 +33,9 @@ Homepage = "https://github.com/Human-Agent-Society/reef-client"
 Repository = "https://github.com/Human-Agent-Society/reef-client"
 Issues = "https://github.com/Human-Agent-Society/reef-client/issues"
 
-[project.optional-dependencies]
-# What the checks of this repository run with; the package itself has no dependency.
+# What the checks of this repository run with. A dependency group (PEP 735) is no part of the built package: an
+# extra would be a ``Requires-Dist`` line of its metadata, and Reef checks that reef-client declares none.
+[dependency-groups]
 dev = ["mypy", "pytest", "ruff"]
 
 [tool.setuptools]
