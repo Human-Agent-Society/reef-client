@@ -26,6 +26,22 @@ import package is the inner [`reef_client/`](reef_client) directory:
   step runs, Reef refuses the send, and the change waits for the next `run`
   or `sync`. In a split deployment, give the harness service with
   `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control.
+- [`recipe.py`](reef_client/recipe.py) is the helper of a recipe's scripts
+  (`from reef_client.recipe import Reef`): `Reef.from_env()` reads the round
+  that Reef runs the script in, and its methods call the round routes with the
+  round token: read the scenario's records, register some as a trajectory set
+  and find it again by its key (`Reef.registered_set`), train on it, wait for the job and propose its artifact, register task
+  directories as a benchmark and download a task (`Reef.register_tasks`,
+  `Reef.download_task`), read the files of a harness artifact and import edited
+  ones (`Reef.artifact_tree`, `Reef.import_artifact`), evaluate an artifact and
+  read the scores and the replies of its rollouts (`Reef.evaluate`,
+  `Reef.evaluation`, `Reef.evaluation_rollout`, with `messages=True` for the
+  agent's conversation too), keep state across
+  rounds, set when the next round opens or finish the run, and, in the tests,
+  write the decision that Harbor reads (`Reef.decide`). `Reef.model_url` and
+  `Reef.model_token` are the base URL and the key for a client that calls the
+  model that the scenario serves. Install it in the
+  recipe's image with `pip install reef-client`.
 - [`skill.py`](reef_client/skill.py) fetches and syncs the scenario's served
   skill file (`fetch_skill`/`sync_skill`);
 - [`provider_protocol.py`](reef_client/provider_protocol.py) holds the
@@ -91,6 +107,11 @@ for step in range(3):
   `report_schema` (`contract(scenario)`) before it sends it, and raises
   `ReportCheckError` (HTTP status 400) that names the field, such as
   `metadata.passed is required`.
+- A refused call raises `ReefClientError`. Act on its `status` and `code`,
+  such as `model_not_ready`; `message` is the text for a person. `retryable`
+  says whether the same request can pass later, and `request_id` finds the
+  refusal in the Reef logs. `code` is `None` when the answer names none, and
+  `retryable` and `request_id` are `None` for a model route and an older Reef.
 - In a split deployment, the model calls (`inference*`) and
   `wait_for_inference` go to the inference service, and the other calls,
   `report` included, go to control: use one client for each.
@@ -107,7 +128,8 @@ python -m reef_client import records.jsonl --url https://reef.example.com --scen
 ```
 
 No `reef-infra`, training libraries, or third-party HTTP client is required.
-Authentication is read from `REEF_TOKEN` when set.
+Authentication is read from `REEF_TOKEN` when set. Without `--url`, the importer
+uses the URL in `REEF_URL`.
 
 Each UTF-8 JSONL line is an existing record envelope. IDs must stay stable and
 reports must follow their referenced inferences:
