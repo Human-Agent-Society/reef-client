@@ -273,12 +273,19 @@ def test_a_recipe_without_a_report_type_passes_every_report_and_an_older_reef_sa
         client.check_report("s", {"score": 1})
 
 
-def test_an_integer_too_large_for_a_float_is_an_integer() -> None:
-    """The check answers for every JSON number, also one that no float holds: it raised ``OverflowError`` there."""
+def test_an_integer_that_no_float_holds_is_refused_as_reef_refuses_it(reef) -> None:
+    """Reef refuses a report whose integer field holds a number too large for a float, and reads the
+    ``OverflowError`` of ``check_schema_value`` to do so: the function keeps that error, and ``check_report`` gives
+    the refusal in Reef's words. An earlier change of this client made such a number pass the check."""
     schema = {"type": "object", "properties": {"n": {"type": "integer"}, "x": {"type": "number"}}}
-    check_schema_value({"n": 10**400, "x": 10**400}, schema, "")
+    check_schema_value({"n": 10**300, "x": 10**400}, schema, "")
     check_schema_value({"n": 2.0}, schema, "")
+    with pytest.raises(OverflowError):
+        check_schema_value({"n": 10**309}, schema, "")
     with pytest.raises(ReportCheckError, match="n must be an integer"):
         check_schema_value({"n": 2.5}, schema, "")
-    with pytest.raises(ReportCheckError, match="n must be an integer"):
-        check_schema_value({"n": float("inf")}, schema, "")
+    _, client = reef
+    client.report_schemas["s"] = schema
+    with pytest.raises(ReportCheckError, match="an integer holds a number that is too large"):
+        client.check_report("s", {"n": 10**309})
+    client.check_report("s", {"n": 10**300})
