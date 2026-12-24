@@ -18,7 +18,7 @@ import package is the inner [`reef_client/`](reef_client) directory:
   report against the scenario's `report_schema` in
   [`report_schema.py`](reef_client/report_schema.py), and the one HTTP call
   that every client module sends in [`_http.py`](reef_client/_http.py).
-- [`harness.py`](reef_client/harness.py) syncs an agent's harness with Reef
+- [`harness/`](reef_client/harness) syncs an agent's harness with Reef
   (`reef-client harness connect|run|sync|status|disconnect`): it runs the
   agent with the artifact Reef serves as a layer over the person's own
   configuration, which it never writes. `reef-client harness connect` sets a
@@ -29,7 +29,11 @@ import package is the inner [`reef_client/`](reef_client) directory:
   Claude Code's memory, so the terminal is back at once. While a training
   step runs, Reef refuses the send, and the change waits for the next `run`
   or `sync`. In a split deployment, give the harness service with
-  `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control.
+  `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control. The package
+  has a module for each part: `layout` (where files live, the locks), `files`
+  (the harness files of an install), `agent` (find or install the agent),
+  `shell` (the agent's command on `PATH`), `install` (`HarnessInstall`) and
+  `cli` (the command).
 - [`recipe.py`](reef_client/recipe.py) is the helper of a recipe's scripts
   (`from reef_client.recipe import Reef`): `Reef.from_env()` reads the round
   that Reef runs the script in, and its methods call the round routes with the
@@ -45,7 +49,8 @@ import package is the inner [`reef_client/`](reef_client) directory:
   write the decision that Harbor reads (`Reef.decide`). `Reef.model_url` and
   `Reef.model_token` are the base URL and the key for a client that calls the
   model that the scenario serves. Install it in the
-  recipe's image with `pip install reef-client`.
+  recipe's image with `pip install reef-client`. The archives of task
+  directories are in [`task_archive.py`](reef_client/task_archive.py).
 - [`verifier.py`](reef_client/verifier.py) writes the model calls of a task's
   verifier, such as a judge's, where Reef reads them
   (`append_verifier_call`). It needs no other file of the package, so a task
@@ -56,7 +61,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
   provider wire format that Reef applies too: the model-call routes, the
   provider headers, the SSE frame reader, and `StreamFold`, which turns a
   streamed Chat Completions, Responses or Anthropic Messages reply into the
-  response the request returns without streaming, with Reef's receipt.
+  response the request returns without streaming, with Reef's receipt. It
+  gives the names of [`sse_frames.py`](reef_client/sse_frames.py) (bytes to
+  events) and [`stream_fold.py`](reef_client/stream_fold.py) (events to a
+  response), which stand alone.
 - [`sse.py`](reef_client/sse.py) converts between buffered chat completions
   and OpenAI-style SSE chunk streams in both directions
   (`synthesize_sse_events` / `SSEAccumulator`, which folds with `StreamFold`).
@@ -65,7 +73,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
   `python -m reef_client.serve`),
   owning session stamping, trajectory capture, receipt collection, and SSE
   passthrough/synthesis so reef-oblivious agents need no SDK. The module's
-  own text lists its control endpoints (`reef-client serve --help`).
+  own text lists its control endpoints (`reef-client serve --help`). Its
+  forwarding engine is [`relay.py`](reef_client/relay.py), which a server with
+  its own routes uses alone (`Relay`, `Exchange`), and its capture store is
+  [`capture.py`](reef_client/capture.py).
 
 The client and skill helpers are re-exported at the package root:
 `from reef_client import ReefClient, fetch_skill, sync_skill`. Import the

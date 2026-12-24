@@ -38,7 +38,7 @@ Issues = "https://github.com/Human-Agent-Society/reef-client/issues"
 dev = ["mypy", "pytest", "ruff"]
 
 [tool.setuptools]
-packages = ["reef_client"]
+packages = ["reef_client", "reef_client.harness"]
 
 [tool.setuptools.package-data]
 # PEP 561: the package is annotated, so a type checker reads the annotations of an installed copy.

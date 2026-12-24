@@ -10,7 +10,7 @@ Two directions, both stdlib-only:
   and rebuilds the buffered response, with Reef's terminal ``agent_record_id``
   receipt, so a passthrough proxy can capture trajectories without delaying
   the client-facing stream. The rules of the fold are the ones of
-  ``reef_client.provider_protocol.StreamFold``, which Reef applies too.
+  ``reef_client.stream_fold.StreamFold``, which Reef applies too.
 
 Both directions carry every field of a message, not a list of known ones: a field that one of them dropped, such
 as a reasoning model's ``reasoning``, never reached the agent, which then sent the model a history without it.
@@ -22,15 +22,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from reef_client.provider_protocol import (
-    CHOICE_FIELDS,
-    CHUNK_FIELDS,
-    MESSAGE_EVENTS,
-    SSEFrameDecoder,
-    StreamFold,
-    added_up,
-    frame_values,
-)
+from reef_client.sse_frames import SSEFrameDecoder, frame_values
+from reef_client.stream_fold import CHOICE_FIELDS, CHUNK_FIELDS, MESSAGE_EVENTS, StreamFold, added_up
 
 #: The message fields that carry a model's reasoning text: vLLM writes ``reasoning``, and others ``reasoning_content``.
 #: Both directions carry them as they carry any other field; the name stays for callers of 0.4.1.
@@ -111,7 +104,7 @@ class SSEAccumulator:
     Feed raw response bytes as they arrive, then call ``finish``; ``completion`` is then the response that the
     request returns without streaming, in the stream's own dialect (Chat Completions, Responses or Anthropic
     Messages), and ``agent_record_id`` is Reef's receipt from the end of the stream. ``StreamFold`` of
-    ``reef_client.provider_protocol`` defines the fold. ``done`` is true once the stream sent ``[DONE]``.
+    ``reef_client.stream_fold`` defines the fold. ``done`` is true once the stream sent ``[DONE]``.
 
     Each JSON event goes through ``_apply_chunk``, so a subclass can change an event before the fold reads it.
     """

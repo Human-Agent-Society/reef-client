@@ -1,0 +1,123 @@
+"""Each subsystem imports only the modules below it, and a name that moved is still at its old place.
+
+The table is the design: a module that needs a new import either belongs to another layer or the table changes
+with it, in the same review. Without the test, one convenient import ties the relay to the client again.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+import reef_client
+
+PACKAGE = Path(reef_client.__file__).parent
+
+#: The modules of ``reef_client`` that each module may import; a module that is not listed may import none.
+ALLOWED = {
+    "__init__": {"client", "skill"},
+    "__main__": {"harness", "record_import", "serve"},
+    "_http": {"errors"},
+    "report_schema": {"errors"},
+    "client": {"_http", "errors", "report_schema"},
+    "skill": {"_http"},
+    "recipe": {"_http", "errors", "task_archive"},
+    # The wire format: frames, then the fold; ``provider_protocol`` gives the names of both.
+    "provider_protocol": {"sse_frames", "stream_fold"},
+    "sse": {"sse_frames", "stream_fold"},
+    # Serve mode: the relay and the capture store stand alone, and only ``serve`` knows both.
+    "relay": {"sse"},
+    "serve": {"capture", "relay"},
+    # The harness command: each module of the package, lowest first.
+    "harness.__init__": {
+        "harness.agent",
+        "harness.cli",
+        "harness.files",
+        "harness.install",
+        "harness.layout",
+        "harness.shell",
+    },
+    "harness.agent": {"harness.layout"},
+    "harness.shell": {"harness.layout"},
+    "harness.install": {"client", "harness.agent", "harness.files", "harness.layout", "harness.shell"},
+    "harness.cli": {"client", "harness.agent", "harness.install", "harness.layout", "harness.shell"},
+}
+
+
+def modules() -> dict[str, Path]:
+    return {
+        path.relative_to(PACKAGE).with_suffix("").as_posix().replace("/", "."): path for path in PACKAGE.rglob("*.py")
+    }
+
+
+def imported(path: Path) -> set[str]:
+    """The modules of ``reef_client`` that the file at ``path`` imports, anywhere in it."""
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] == "reef_client":
+            found.add(node.module.removeprefix("reef_client").removeprefix("."))
+        elif isinstance(node, ast.Import):
+            found.update(
+                alias.name.removeprefix("reef_client.")
+                for alias in node.names
+                if alias.name.startswith("reef_client.")
+            )
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(modules()))
+def test_a_module_imports_only_the_modules_below_it(name: str) -> None:
+    assert imported(modules()[name]) <= ALLOWED.get(name, set())
+
+
+def test_no_module_imports_one_that_imports_it() -> None:
+    graph = {name: imported(path) for name, path in modules().items()}
+
+    def reaches(start: str, seen: set[str]) -> set[str]:
+        for below in graph.get(start, set()) | graph.get(f"{start}.__init__", set()):
+            if below not in seen:
+                seen.add(below)
+                reaches(below, seen)
+        return seen
+
+    # A package's entry module gives the names of its own modules, which is no cycle.
+    assert [name for name in graph if not name.endswith("__init__") and name in reaches(name, set())] == []
+
+
+def test_a_name_that_moved_is_the_same_object_at_its_old_place() -> None:
+    from reef_client import (
+        capture,
+        harness,
+        provider_protocol,
+        recipe,
+        relay,
+        serve,
+        sse_frames,
+        stream_fold,
+        task_archive,
+    )
+    from reef_client.harness import cli, files, install, layout, shell
+
+    assert serve.Relay is relay.Relay and serve.Exchange is relay.Exchange
+    assert serve._HOP_BY_HOP is relay.HOP_BY_HOP and serve.RECEIPT_HEADER is relay.RECEIPT_HEADER
+    assert serve.CaptureStore is capture.CaptureStore and serve.CapturedTurn is capture.CapturedTurn
+    assert provider_protocol.SSEFrameDecoder is sse_frames.SSEFrameDecoder
+    assert provider_protocol.frame_data is sse_frames.frame_data and provider_protocol.SSE_DONE is sse_frames.SSE_DONE
+    assert provider_protocol.StreamFold is stream_fold.StreamFold
+    assert provider_protocol.merge_reasoning_details is stream_fold.merge_reasoning_details
+    assert provider_protocol.CHUNK_FIELDS is stream_fold.CHUNK_FIELDS
+    assert recipe.pack_tasks is task_archive.pack_tasks and recipe.unpack_task is task_archive.unpack_task
+    assert harness.HarnessInstall is install.HarnessInstall and harness.main is cli.main
+    assert harness.synced_files is files.synced_files and harness.locked is layout.locked
+    assert harness.route_through_reef is shell.route_through_reef
+
+
+def test_every_module_is_in_the_built_package() -> None:
+    """A package that ``pyproject.toml`` does not list is missing from the wheel, and nothing else says so."""
+    listed = (PACKAGE.parent / "pyproject.toml").read_text(encoding="utf-8").split("packages = [")[1].split("]")[0]
+    packages = {
+        path.parent.relative_to(PACKAGE.parent).as_posix().replace("/", ".") for path in PACKAGE.rglob("__init__.py")
+    }
+    assert {name.strip().strip('"') for name in listed.split(",")} == packages

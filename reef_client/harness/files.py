@@ -1,0 +1,75 @@
+"""The harness files of an install: which paths the templates of an adapter name, and what those files hold."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+
+def file_pattern(templates: Sequence[str]) -> re.Pattern[str]:
+    """One pattern that matches the render paths of an adapter's harness files: ``{name}`` is one path segment."""
+    parts = [re.escape(template).replace(re.escape("{name}"), "[^/]+") for template in templates]
+    return re.compile("|".join(f"(?:{part})" for part in parts) or "(?!)")
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
+    """The harness files under ``directory``, by render path: each file whose relative path matches one of
+    ``templates``, as ``file_pattern`` reads them.
+
+    Only the directories that a template names are listed, so the cost follows the harness files and not what else
+    the directory holds, such as an agent's sessions or its packages. A link is never followed, to a file or to a
+    directory: what it names is outside the install. A file that is not UTF-8 text is no harness file.
+    """
+    pattern = file_pattern(templates)
+    found: set[Path] = set()
+    for template in templates:
+        found.update(template_matches(directory, template.split("/")))
+    files: dict[str, str] = {}
+    for path in sorted(found):
+        relative = path.relative_to(directory).as_posix()
+        if pattern.fullmatch(relative):
+            try:
+                files[relative] = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+    return files
+
+
+def template_matches(directory: Path, segments: Sequence[str]) -> Iterator[Path]:
+    """The regular files below ``directory`` whose path matches ``segments``, the path segments of a template; no
+    path that goes through a link.
+
+    Each segment is matched against the names that its directory lists, so a name matches in its own case on any
+    filesystem, and a segment that is empty, ``.`` or ``..`` matches nothing: no template reads outside
+    ``directory``.
+    """
+    segment, rest = segments[0], segments[1:]
+    if segment in ("", ".", ".."):
+        return
+    names = file_pattern([segment])
+    try:
+        entries = [entry for entry in directory.iterdir() if names.fullmatch(entry.name)]
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        if not rest:
+            if entry.is_file():
+                yield entry
+        elif entry.is_dir():
+            yield from template_matches(entry, rest)
+
+
+__all__ = [
+    "digest",
+    "file_pattern",
+    "synced_files",
+    "template_matches",
+]

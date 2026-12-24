@@ -35,6 +35,10 @@ jobs:
           uv pip install --python smoke/bin/python dist/*.whl
           smoke/bin/python -c "from reef_client import ReefClient; print('ok')"
           smoke/bin/reef-client --help
+          # Each command imports its own modules: a package missing from the wheel fails here.
+          smoke/bin/reef-client harness --help
+          smoke/bin/reef-client serve --help
+          smoke/bin/reef-client import --help
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

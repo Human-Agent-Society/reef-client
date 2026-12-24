@@ -1,0 +1,231 @@
+"""Server-Sent Events framing: split a byte stream into event frames and read the JSON events that they hold.
+
+``SSEFrameDecoder`` splits an arbitrarily chunked stream into frames without changing a byte, ``frame_data`` and
+``frame_payloads`` read one frame, and ``stream_events`` and ``response_events`` read the JSON events of a stream
+or of a body. Nothing here knows a provider's dialect: ``reef_client.stream_fold`` folds the events.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+#: The data of the event that ends a Chat Completions stream.
+SSE_DONE = "[DONE]"
+
+
+class SSEFrameDecoder:
+    """Split an arbitrarily chunked Server-Sent Events byte stream into frames without changing a byte.
+
+    Values: a frame is the bytes of one event up to and including the empty
+    line that ends it, where a line ends with CR, LF or CRLF as the SSE spec
+    allows. ``buffer`` holds the bytes fed since the last frame was returned.
+    ``after_line_end`` is true when the last byte of ``buffer`` ends a line;
+    ``pending_cr`` is true when that byte is a CR that a following LF extends
+    into CRLF; ``pending_frame`` is true when ``buffer`` is a whole frame that
+    ends with such a CR, so the next byte decides whether an LF belongs to it.
+    All three flags are false while ``buffer`` is empty.
+    Purpose: a reader of a live stream feeds each chunk as it arrives and acts
+    on each whole frame. The frames that :meth:`feed` returns, followed by the
+    bytes that :meth:`finish` returns, are the fed bytes in their order.
+    """
+
+    CR = ord("\r")
+    LF = ord("\n")
+    #: A line-end byte. The bytes between two of them change the state in one step (``feed_run``).
+    LINE_END = re.compile(rb"[\r\n]")
+
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+        self.after_line_end = False
+        self.pending_cr = False
+        self.pending_frame = False
+
+    def feed(self, chunk: bytes) -> tuple[bytes, ...]:
+        """Append ``chunk`` and return the frames that it completed, in order.
+
+        Only a line-end byte can end a frame, so the decoder steps byte by byte through the CR and LF bytes alone, and
+        appends each run of other bytes at once: a stream of large events costs one step per line, not per byte.
+        """
+        frames: list[bytes] = []
+        position = 0
+        for line_end in self.LINE_END.finditer(chunk):
+            if line_end.start() > position:
+                self.feed_run(chunk[position : line_end.start()], frames)
+            self.feed_line_end(chunk[line_end.start()], frames)
+            position = line_end.end()
+        if position < len(chunk):
+            self.feed_run(chunk[position:], frames)
+        return tuple(frames)
+
+    def feed_run(self, run: bytes, frames: list[bytes]) -> None:
+        """Append ``run``, one or more bytes that are neither CR nor LF, adding to ``frames`` a frame that it ends.
+
+        The first byte of the run ends a frame held back by a trailing CR, because it is not the LF of a CRLF. After
+        the run, the last line has text, and no CR waits for an LF.
+        """
+        if self.pending_frame:
+            frames.append(self.take_frame())
+        self.buffer += run
+        self.pending_cr = False
+        self.after_line_end = False
+
+    def feed_line_end(self, value: int, frames: list[bytes]) -> None:
+        """Append ``value``, a CR or an LF byte, adding to ``frames`` the frame that it ends, if any."""
+        # A CR that ends an empty line may still be the first byte of CRLF.
+        # Delay that frame until the following byte makes the choice clear.
+        if self.pending_frame:
+            if value == self.LF:
+                self.buffer.append(value)
+                frames.append(self.take_frame())
+                return
+            frames.append(self.take_frame())
+
+        self.buffer.append(value)
+        if self.pending_cr:
+            self.pending_cr = False
+            if value == self.LF:
+                return
+
+        if value == self.CR:
+            self.pending_frame = self.after_line_end
+            self.after_line_end = True
+            self.pending_cr = True
+        elif self.after_line_end:
+            frames.append(self.take_frame())
+        else:
+            self.after_line_end = True
+
+    def finalize(self) -> tuple[tuple[bytes, ...], bytes]:
+        """End the stream: the frame held back by a trailing CR, if any, and the bytes of an unfinished event.
+
+        The decoder is empty afterwards.
+        """
+        frames = (bytes(self.buffer),) if self.pending_frame else ()
+        remainder = b"" if frames else bytes(self.buffer)
+        self.reset()
+        return frames, remainder
+
+    def finish(self) -> bytes:
+        """Return every byte not already returned, including a final whole frame; the decoder is empty afterwards."""
+        frames, remainder = self.finalize()
+        return b"".join(frames) + remainder
+
+    def take_frame(self) -> bytes:
+        """Return ``buffer`` as one frame and empty the decoder."""
+        frame = bytes(self.buffer)
+        self.reset()
+        return frame
+
+    def reset(self) -> None:
+        """Empty ``buffer`` and clear the line-end flags."""
+        self.buffer = bytearray()
+        self.after_line_end = False
+        self.pending_cr = False
+        self.pending_frame = False
+
+
+def frame_data(frame: bytes) -> str:
+    """The data of one SSE event ``frame``: the values of its ``data:`` lines, joined by LF.
+
+    Each value loses one leading space. The result is empty when the frame has
+    no ``data:`` line. The frame is read as UTF-8 with invalid bytes replaced,
+    as the SSE spec reads a stream.
+    """
+    text = frame.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.startswith("data:") and text.endswith("\n\n") and text.count("\n") == 2:
+        # The frame of nearly every event of a model stream: one ``data:`` line and the empty line.
+        return text[6:-2] if text[5:6] == " " else text[5:-2]
+    return "\n".join([line[5:].removeprefix(" ") for line in text.split("\n") if line.startswith("data:")])
+
+
+def frame_payloads(frame: bytes) -> list[str]:
+    """The payloads of one SSE event ``frame``: its data, or each line of its data when the data is not one JSON value.
+
+    The data of an event is one JSON value, as the SSE spec reads it. A sender
+    that leaves out the empty lines between events puts several values in one
+    event, one on each data line, so data of several lines that is not one
+    JSON value is read line by line. A payload may be :data:`SSE_DONE` or text
+    that is not JSON; the caller decides what it skips.
+    """
+    data = frame_data(frame)
+    if "\n" not in data:
+        return [data]
+    try:
+        json.loads(data)
+    except json.JSONDecodeError:
+        return data.split("\n")
+    return [data]
+
+
+def stream_events(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """The JSON objects in the events of an SSE byte stream, in order, up to the ``[DONE]`` event.
+
+    ``chunks`` are read one at a time, and no chunk is read after the one that
+    ends the ``[DONE]`` event, so a sender that keeps the connection open
+    after it does not hold the reader. :class:`SSEFrameDecoder` splits the
+    chunks into events, and :func:`frame_payloads` reads the payloads of each
+    event. A payload that is not JSON, and a value that is not an object, is
+    skipped.
+    """
+
+    def frames() -> Iterator[bytes]:
+        decoder = SSEFrameDecoder()
+        for chunk in chunks:
+            yield from decoder.feed(chunk)
+        yield decoder.finish()
+
+    for frame in frames():
+        for value in frame_values(frame):
+            if isinstance(value, str):
+                return
+            yield value
+
+
+def frame_values(frame: bytes) -> Iterator[dict[str, Any] | str]:
+    """What the payloads of one SSE event ``frame`` hold: each JSON object, and :data:`SSE_DONE` for the payload
+    that ends a Chat Completions stream.
+
+    A payload that is not JSON, and a value that is not an object, is skipped: a malformed event costs its own
+    content, never the stream.
+    """
+    for payload in frame_payloads(frame):
+        if payload == SSE_DONE:
+            yield SSE_DONE
+            continue
+        try:
+            value = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            yield value
+
+
+def response_events(body: str) -> list[dict[str, Any]]:
+    """The JSON objects of a provider response body, streamed or not.
+
+    A body that starts with ``{`` is one JSON object: the list holds it, or is
+    empty when the body does not parse. Any other body is an SSE stream, read
+    by :func:`stream_events`.
+    """
+    if body.lstrip().startswith("{"):
+        try:
+            return [json.loads(body)]
+        except json.JSONDecodeError:
+            return []
+    return list(stream_events([body.encode()]))
+
+
+__all__ = [
+    "SSE_DONE",
+    "SSEFrameDecoder",
+    "frame_data",
+    "frame_payloads",
+    "frame_values",
+    "response_events",
+    "stream_events",
+]
