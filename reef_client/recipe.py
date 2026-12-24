@@ -769,9 +769,11 @@ def wait_until_ended(read: Callable[[], Started], name: str, timeout_s: float | 
     ``timeout_s``."""
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
     while not (value := read()).ended:
-        if deadline is not None and time.monotonic() >= deadline:
+        remaining_s = poll_s if deadline is None else deadline - time.monotonic()
+        if remaining_s <= 0:
             raise TimeoutError(f"{name} is {value.state} after {timeout_s} s")
-        time.sleep(poll_s)
+        # The last wait ends at the deadline: a ``timeout_s`` shorter than ``poll_s`` is not a wait of ``poll_s``.
+        time.sleep(min(poll_s, remaining_s))
     return value
 
 

@@ -11,7 +11,8 @@ CODED_TEXT = re.compile(r"([a-z][a-z0-9]*(?:_[a-z0-9]+)+): (.*)", re.DOTALL)
 
 
 class ReefClientError(RuntimeError):
-    """The service answered with a status of 400 or more.
+    """The service answered with a status of 400 or more, or with a body that is not JSON where Reef answers JSON
+    (``status`` is then 200).
 
     Values: ``status`` is the HTTP status and ``body`` the body as text. ``content_type`` is the bare mime type
     (parameters like charset stripped), mirroring aiohttp's ``.content_type``, or None when the answer names none.

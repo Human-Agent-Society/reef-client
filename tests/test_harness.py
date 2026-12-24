@@ -497,3 +497,71 @@ def test_the_synced_files_are_found_without_reading_the_rest_of_the_install(tmp_
     ]
     assert synced_files(tmp_path, templates) == {"claude/memory/MEMORY.md": "- a note\n"}
     assert "node_modules" not in listed and "pkg" not in listed and "outside" not in listed
+
+
+def test_a_startup_file_that_is_not_utf8_keeps_its_bytes_and_its_line_ends(tmp_path: Path, monkeypatch) -> None:
+    """The file is the person's, in the encoding their shell reads: the client adds and removes its own block, and
+    every other byte stays."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    profile = tmp_path / "home" / ".zshrc"
+    profile.parent.mkdir()
+    own = b"export NAME=caf\xe9\r\nalias ll='ls -l'\r\n"
+    profile.write_bytes(own)
+    assert route_through_reef("claude", "s", tmp_path / "install") == (None, profile)
+    assert profile.read_bytes().startswith(own) and b"reef-client/bin" in profile.read_bytes()
+    # What the person adds below the block later stays too.
+    profile.write_bytes(profile.read_bytes() + b"export LATER=1\r\n")
+    assert unroute("claude", "s")
+    assert profile.read_bytes() == own + b"export LATER=1\r\n"
+    # A file without a last line end gets one, and nothing else changes.
+    profile.write_bytes(b"export A=1")
+    route_through_reef("claude", "s", tmp_path / "install")
+    assert unroute("claude", "s") and profile.read_bytes() == b"export A=1\n"
+
+
+def test_connect_refuses_to_write_over_changes_that_reef_does_not_have(
+    tmp_path: Path, monkeypatch, split_reef
+) -> None:
+    """A second connect installs the head anew. What a session changed and no sync has sent would be lost with no
+    word: the person sends or drops it first."""
+    control, harness = split_reef
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.delenv("REEF_HARNESS_URL", raising=False)
+    directory = tmp_path / "s"
+    HarnessInstall.create(directory, control.url, "s", token=None, harness_url=harness.url).connect()
+    (directory / "claude" / "CLAUDE.md").write_text("What the session learned.\n")
+    arguments = ["connect", "s", "--reef", control.url, "--harness-url", harness.url, "--dir", str(directory)]
+    with pytest.raises(SystemExit, match=r"changes that Reef does not have: claude/CLAUDE.md\. .*sync --discard"):
+        main(arguments)
+    assert (directory / "claude" / "CLAUDE.md").read_text() == "What the session learned.\n"
+
+
+def test_a_record_that_is_no_record_says_what_to_do(tmp_path: Path) -> None:
+    for text in ["{", "[]", "{}", "\xff", '{"reef_url": "http://reef.invalid", "files": {}}']:
+        (tmp_path / INSTALL_FILE).write_bytes(text.encode("latin-1"))
+        with pytest.raises(HarnessSyncError, match="is not the record of an install .* connect"):
+            HarnessInstall.open(tmp_path)
+
+
+def test_a_question_that_gets_no_answer_and_a_ctrl_c_end_the_command_without_a_traceback(
+    tmp_path: Path, monkeypatch, split_reef
+) -> None:
+    from reef_client.harness import cli
+
+    control, _ = split_reef
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda _question: (_ for _ in ()).throw(EOFError()))
+    with pytest.raises(HarnessSyncError, match="Reef URL: got no answer"):
+        cli.ask("Reef URL:")
+
+    def interrupted(self: HarnessInstall) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(HarnessInstall, "connect", interrupted)
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as stopped:
+        main(["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "s")])
+    assert stopped.value.code == 130

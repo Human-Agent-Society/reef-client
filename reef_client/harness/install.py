@@ -74,7 +74,21 @@ class HarnessInstall:
         path = directory / INSTALL_FILE
         if not path.is_file():
             raise HarnessSyncError(f"nothing is installed at {directory}: run reef-client harness connect first")
-        return cls(directory, json.loads(path.read_text(encoding="utf-8")), timeout_s=timeout_s)
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(record, dict)
+                or not isinstance(record.get("reef_url"), str)
+                or not isinstance(record.get("files"), dict)
+                or not isinstance(record.get("synced"), list)
+            ):
+                raise ValueError("no record of an install")
+        except ValueError as exc:  # not JSON, not UTF-8, or not a record
+            raise HarnessSyncError(
+                f"{path} is not the record of an install ({exc}): remove {directory}, then run reef-client harness "
+                "connect"
+            ) from exc
+        return cls(directory, record, timeout_s=timeout_s)
 
     @classmethod
     def create(
