@@ -235,3 +235,28 @@ def test_a_copy_of_the_module_alone_writes_a_call(tmp_path):
     file = tmp_path / "calls.jsonl"
     subprocess.run([sys.executable, "-I", "-S", "-c", script, str(tmp_path), str(file)], check=True)
     assert len(lines(file)) == 1
+
+
+def nested(levels: int) -> object:
+    value: object = "x"
+    for _ in range(levels):
+        value = [value] if levels % 2 else {"a": value}
+    return value
+
+
+def test_the_depth_of_a_call_has_one_bound_on_every_python(tmp_path) -> None:
+    """Where ``json.dumps`` gives up depends on the Python that runs it: about 1,000 levels on 3.10 and more than
+    100,000 on 3.14. A verifier on a newer Python wrote a line that Reef, on its own Python, could not read. The
+    bound is counted, so the same call is taken or refused everywhere, and what is taken is read back."""
+    from reef_client.verifier import MAX_NESTING
+
+    file = tmp_path / "judge" / "calls.jsonl"
+    # Two levels are the call's own: the line, and the request or the response in it.
+    for levels in (1, MAX_NESTING - 2):
+        assert append_verifier_call({"deep": nested(levels)}, RESPONSE, started_at=1.0, duration_s=1.0, file=file)
+    assert [len(json.dumps(call["request"])) > 0 for call in lines(file)] == [True, True]
+    for levels in (MAX_NESTING - 1, 250, 900):
+        for request, response in (({"deep": nested(levels)}, RESPONSE), (REQUEST, {"deep": nested(levels)})):
+            with pytest.raises(ValueError, match=f"nests deeper than {MAX_NESTING} levels"):
+                append_verifier_call(request, response, started_at=1.0, duration_s=1.0, file=file)
+    assert len(lines(file)) == 2
