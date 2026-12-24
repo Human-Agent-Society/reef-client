@@ -19,8 +19,8 @@ import pytest
 from reef_client.serve import CaptureStore, ServeConfig, build_handler
 
 EVENT = b"data: " + json.dumps({"id": "c", "choices": [{"index": 0, "delta": {"content": "x" * 4000}}]}).encode()
-EVENTS = 2000  # 8 MB: more than the buffers of a connection hold
-BIG = {"id": "c", "choices": [{"index": 0, "message": {"role": "assistant", "content": "y" * 3_000_000}}]}
+EVENTS = 500  # 2 MB: many times what the buffers of the connection hold
+BIG = {"id": "c", "choices": [{"index": 0, "message": {"role": "assistant", "content": "y" * 1_200_000}}]}
 REQUEST = json.dumps({"model": "m", "stream": True, "messages": []}).encode()
 #: The bound of the sidecar here: long enough that a loaded machine does not cut a client that reads.
 BOUND_S = 0.5
@@ -60,7 +60,16 @@ def sidecar() -> Iterator[tuple[int, CaptureStore]]:
         capture_paths=("/v1/chat/completions", "/v1/big"),
         send_timeout_s=BOUND_S,
     )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(config, store))
+
+    class SmallBuffer(build_handler(config, store)):  # type: ignore[misc]
+        """The sidecar with a small send buffer, which the system then keeps: a write waits for the client's reads,
+        where a large buffer would take a whole answer at once."""
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SmallBuffer)
     for each in (upstream, server):
         threading.Thread(target=each.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
@@ -100,11 +109,11 @@ def test_a_client_that_reads_slowly_gets_its_whole_answer(sidecar) -> None:
     started = time.monotonic()
     with post(port, "/v1/big", b'{"model": "m"}') as raw:
         answer = b""
-        while b"\r\n\r\n" not in answer or len(answer.split(b"\r\n\r\n", 1)[1]) < 3_000_000:
-            piece = raw.recv(262144)
+        while b"\r\n\r\n" not in answer or len(answer.split(b"\r\n\r\n", 1)[1]) < 1_200_000:
+            piece = raw.recv(65536)
             assert piece, "the sidecar cut a client that was reading"
             answer += piece
-            time.sleep(0.08)
+            time.sleep(0.05)
     assert time.monotonic() - started > BOUND_S
     assert json.loads(answer.split(b"\r\n\r\n", 1)[1]) == BIG
 
