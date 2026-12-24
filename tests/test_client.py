@@ -118,3 +118,36 @@ def test_an_error_reads_the_code_and_the_message_of_each_body(body, code, messag
     # What callers of an earlier release read stays.
     assert (error.status, error.body, error.content_type) == (409, body, "application/json")
     assert str(error) == f"Reef service returned 409: {body}"
+
+
+def test_wait_ready_uses_its_whole_timeout_when_the_interval_is_longer(reef):
+    # One failure, then ready: with an interval above the timeout, the client still asks again before it gives up.
+    _Reef.healthz_failures = 1
+    reef.wait_ready(timeout_s=0.3, interval_s=60)
+    assert _Reef.healthz_failures == 0
+
+
+def test_a_skill_that_reef_refuses_raises_the_error_of_every_other_call(reef):
+    from reef_client import fetch_skill
+
+    with pytest.raises(ReefClientError) as refused:
+        fetch_skill(reef.service_url, "s", token="t")
+    assert (refused.value.status, refused.value.message) == (404, "no /reef/harness")
+
+
+def test_the_moved_names_are_the_same_objects_at_their_old_place():
+    from reef_client import client, errors, report_schema
+
+    assert client.ReefClientError is errors.ReefClientError is ReefClientError
+    assert client.check_schema_value is report_schema.check_schema_value
+    assert client.CODED_TEXT is errors.CODED_TEXT
+
+
+def test_the_arguments_of_a_post_own_their_headers_whatever_the_case_of_an_extra_one():
+    from reef_client._http import merged_headers, with_query
+
+    own = {"x-reef-scenario": "mine", "Authorization": "Bearer t"}
+    extra = {"X-Reef-Scenario": "theirs", "authorization": "Bearer other", "X-Trace": "1"}
+    assert merged_headers(own, extra) == {**own, "X-Trace": "1"}
+    assert with_query("/p", a=1, b=None, c="x y") == "/p?a=1&c=x+y"
+    assert with_query("/p", a=None) == "/p"

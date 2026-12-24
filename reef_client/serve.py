@@ -45,41 +45,78 @@ import contextlib
 import http.client
 import json
 import re
+import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
 
-_HOP_BY_HOP = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
-    "host",
-    "content-length",  # always recomputed for the forwarded body
-}
+#: The headers of one connection, which a relay never passes on (RFC 9110, section 7.6.1), with the two that it
+#: writes itself: ``Host`` and ``Content-Length``, which it computes for the body it sends.
+HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    }
+)
+_HOP_BY_HOP = HOP_BY_HOP  # the name before 0.20
 
 RECEIPT_HEADER = "x-reef-agent-record-id"
 
 SESSION_PREFIX = "/s/"
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9._~-]+")
 
+#: The paths of the control endpoints, with those below ``/_sessions/``: serve mode answers them and forwards the rest.
+CONTROL_PATHS = frozenset({"/_session", "/_sessions", "/_captures"})
+#: The head of a Server-Sent Events response that the relay writes itself.
+SSE_HEAD = (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"))
+#: The chunk that ends a chunked body.
+LAST_CHUNK = b"0\r\n\r\n"
+#: What a failed connection to the upstream raises, on the request or while its answer is read.
+UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
+
+
+def end_to_end_headers(headers: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``headers`` without those of one connection: :data:`HOP_BY_HOP` and each name that a ``Connection`` header
+    lists, as RFC 9110 has a relay remove them."""
+    pairs = list(headers)
+    listed = {
+        token.strip().lower() for name, value in pairs if name.lower() == "connection" for token in value.split(",")
+    }
+    return [(name, value) for name, value in pairs if name.lower() not in HOP_BY_HOP and name.lower() not in listed]
+
 
 def has_tools(body: dict[str, Any] | None) -> bool:
     """Main-loop heuristic: agent-loop calls carry tool definitions; harness
     side tasks (title generation, compression summaries, ...) share the
     endpoint but must not register as turns."""
-    return bool(body) and "tools" in body
+    return body is not None and "tools" in body
+
+
+def stamp_every_post(body: dict[str, Any] | None, method: str) -> bool:
+    """The default ``ServeConfig.stamp_when``: every POST."""
+    return method == "POST"
+
+
+def stamp_tool_calls(body: dict[str, Any] | None, method: str) -> bool:
+    """``ServeConfig.stamp_when`` for the calls of the agent's main loop alone (``has_tools``)."""
+    return method == "POST" and has_tools(body)
 
 
 @dataclass
@@ -107,8 +144,14 @@ class CaptureStore:
             self._turns.append(turn)
 
     def snapshot(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Each kept turn as a dict of its fields, oldest first; with ``session_id``, the turns of that session.
+
+        The lock is held only to copy the list of turns, so a long snapshot never holds a capture back. Each dict
+        is new, and its ``request`` and ``response`` are the kept objects: read them, do not change them.
+        """
         with self._lock:
-            return [asdict(turn) for turn in self._turns if session_id is None or turn.session_id == session_id]
+            turns = list(self._turns)
+        return [dict(vars(turn)) for turn in turns if session_id is None or turn.session_id == session_id]
 
     def clear(self) -> int:
         with self._lock:
@@ -149,10 +192,11 @@ class SessionRegistry:
 class Exchange:
     """One forwarded call and what the upstream answered.
 
-    ``status`` is the upstream's HTTP status, or 502 when the upstream did not answer; ``error`` then says why, and
-    is None otherwise. ``response`` is the JSON value of a buffered answer, an object or another value such
-    as the string of a refusal, or the answer that a stream adds up to (``SSEAccumulator``); None for a body that is
-    not JSON. ``body`` is the raw body of a buffered answer, and empty
+    ``status`` is the upstream's HTTP status, or 502 when the upstream did not answer or stopped in the middle of a
+    stream; ``error`` then says why, and is None otherwise. ``response`` is the JSON value of a buffered answer, an
+    object or another value such as the string of a refusal, or the answer that a stream adds up to
+    (``SSEAccumulator``); None for a body that is not JSON. For a stream that stopped, it is what the events before
+    the stop add up to. ``body`` is the raw body of a buffered answer, and empty
     for a stream. ``receipt`` is the upstream's ``RECEIPT_HEADER``, from the header or from the stream. ``headers``
     are the upstream's response headers with lower-case names. ``duration_s`` is the time from the request to the
     end of the answer.
@@ -179,6 +223,9 @@ class Relay:
     ``reef_client.serve`` uses it for every forwarded call. A server with its own routes, headers and upstream URL
     (a gateway that holds the provider key, for example) calls ``forward`` from its handler and gets the same
     streaming, the same tolerance of a client that goes away, and the whole answer as an ``Exchange``.
+
+    The relay reads the answer as the upstream sends it, so ask the upstream for no compression
+    (``Accept-Encoding: identity``): a compressed answer reaches the client whole, but the exchange cannot read it.
     """
 
     def __init__(self, client: BaseHTTPRequestHandler, *, timeout_s: float = 7200.0, early_sse_head: bool = True):
@@ -188,12 +235,23 @@ class Relay:
         self.client_gone = False
         self.sse_head_sent = False
 
+    def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
+        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one."""
+        self.client.send_response(status)
+        for name, value in headers:
+            self.client.send_header(name, value)
+        if length is None:
+            self.client.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.client.send_header("Content-Length", str(length))
+        try:
+            self.client.end_headers()
+        except ConnectionError:
+            self.client_gone = True
+
     def reply_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode()
-        self.client.send_response(status)
-        self.client.send_header("Content-Type", "application/json")
-        self.client.send_header("Content-Length", str(len(body)))
-        self.client.end_headers()
+        self.send_head(status, [("Content-Type", "application/json")], length=len(body))
         self.write(body)
 
     def reply_error(self, status: int, message: str) -> None:
@@ -215,13 +273,13 @@ class Relay:
         try:
             self.client.wfile.write(data)
             return True
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             self.client_gone = True
             return False
 
     def write_chunk(self, data: bytes) -> None:
-        if self.write(f"{len(data):X}\r\n".encode() + data + b"\r\n"):
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+        if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
+            with contextlib.suppress(ConnectionError):
                 self.client.wfile.flush()
 
     def begin_sse(self) -> None:
@@ -236,12 +294,9 @@ class Relay:
         load. The price: the receipt header cannot ride a streamed reply
         (it is not known yet) — it stays available in the capture.
         """
-        self.client.send_response(200)
-        self.client.send_header("Content-Type", "text/event-stream")
-        self.client.send_header("Cache-Control", "no-cache")
-        self.client.send_header("Transfer-Encoding", "chunked")
-        self.client.end_headers()
-        self.client.wfile.flush()
+        self.send_head(200, SSE_HEAD)
+        with contextlib.suppress(ConnectionError):
+            self.client.wfile.flush()
         self.sse_head_sent = True
 
     def stream_error(self, message: str, status: int = 502) -> None:
@@ -252,7 +307,13 @@ class Relay:
         """
         event = {"error": {"message": message, "type": "reef_client_serve", "code": status}}
         self.write_chunk(f"data: {json.dumps(event)}\n\n".encode())
-        self.write(b"0\r\n\r\n")
+        self.write(LAST_CHUNK)
+
+    def write_synthesized(self, completion: dict[str, Any], include_usage: bool, receipt: str | None) -> None:
+        """Write the buffered ``completion`` as the events of a stream, and end the body."""
+        for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
+            self.write_chunk(event.encode())
+        self.write(LAST_CHUNK)
 
     def forward(
         self,
@@ -274,7 +335,7 @@ class Relay:
         ``on_exchange`` gets the exchange of an upstream that answered, before the client gets the end of the
         answer: the whole body of a buffered answer, or the last chunk of a stream. So a client that acts on its
         answer finds what ``on_exchange`` kept, a capture for example. It is not called when the upstream did not
-        answer.
+        answer, or stopped in the middle of a stream: the exchange then has its ``error``.
         """
         parsed = urlsplit(url)
         target = parsed.path or "/"
@@ -286,16 +347,13 @@ class Relay:
         if client_stream and self.early_sse_head:
             self.begin_sse()
 
-        # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
-        # answered with a redirect and an empty body, which the agent sees as an empty completion.
-        if parsed.scheme == "https":
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                parsed.hostname, parsed.port, timeout=self.timeout_s
-            )
-        else:
-            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout_s)
         started = time.monotonic()
+        conn: http.client.HTTPConnection | None = None
         try:
+            # The upstream's own scheme: an https upstream (the API platform) over a plain connection is
+            # answered with a redirect and an empty body, which the agent sees as an empty completion.
+            connect = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            conn = connect(parsed.hostname or "", parsed.port, timeout=self.timeout_s)
             conn.request(method, target, body=body, headers=dict(headers))
             response = conn.getresponse()
         except Exception as exc:
@@ -304,7 +362,8 @@ class Relay:
                 self.stream_error(message)
             else:
                 self.reply_error(502, message)
-            conn.close()
+            if conn is not None:
+                conn.close()
             return Exchange(502, None, None, time.monotonic() - started, error=message)
 
         try:
@@ -324,22 +383,31 @@ class Relay:
         receipt = response_headers.get(RECEIPT_HEADER)
 
         if "text/event-stream" in response_headers.get("content-type", ""):
-            accumulator = self.relay_stream(response)
+            accumulator, failure = self.relay_stream(response)
             receipt = accumulator.agent_record_id or receipt
-            exchange = Exchange(
-                response.status, accumulator.completion, receipt, time.monotonic() - started, response_headers
-            )
+            duration_s = time.monotonic() - started
+            if failure is not None:
+                # The client has the head and some events: the failure is one more event, as for a head sent early.
+                self.stream_error(failure)
+                return Exchange(502, accumulator.completion, receipt, duration_s, response_headers, error=failure)
+            exchange = Exchange(response.status, accumulator.completion, receipt, duration_s, response_headers)
             if on_exchange is not None:
                 on_exchange(exchange)
-            self.write(b"0\r\n\r\n")
+            self.write(LAST_CHUNK)
             return exchange
 
-        payload = response.read()
-        completion: dict[str, Any] | None = None
         try:
+            payload = response.read()
+        except UPSTREAM_ERRORS as exc:
+            message = f"reef-client serve: the upstream stopped in its answer: {exc!r}"
+            if self.sse_head_sent:
+                self.stream_error(message)
+            else:
+                self.reply_error(502, message)
+            return Exchange(502, None, receipt, time.monotonic() - started, response_headers, error=message)
+        completion: Any = None
+        with contextlib.suppress(ValueError):  # not JSON, or not UTF-8
             completion = json.loads(payload)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            completion = None
         exchange = Exchange(
             response.status, completion, receipt, time.monotonic() - started, response_headers, payload
         )
@@ -349,62 +417,49 @@ class Relay:
         if self.sse_head_sent:
             # The head is committed: an upstream failure becomes an error
             # event, a buffered completion is re-synthesized as SSE.
-            if response.status >= 400 or completion is None:
+            if response.status >= 400 or not isinstance(completion, dict):
                 detail = payload.decode("utf-8", "replace")[:2048] or "empty upstream response"
                 self.stream_error(detail, status=response.status)
-                return exchange
-            for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
-                self.write_chunk(event.encode())
-            self.write(b"0\r\n\r\n")
+            else:
+                self.write_synthesized(completion, include_usage, receipt)
             return exchange
 
         if not client_stream or response.status >= 400 or not self.early_sse_head:
             # Buffered relay; upstream errors keep their status verbatim.
-            self.client.send_response(response.status)
-            for key, value in response.getheaders():
-                if key.lower() in _HOP_BY_HOP:
-                    continue
-                self.client.send_header(key, value)
-            self.client.send_header("Content-Length", str(len(payload)))
-            self.client.end_headers()
+            self.send_head(response.status, end_to_end_headers(response.getheaders()), length=len(payload))
             self.write(payload)
             return exchange
 
         # The client asked for a stream but the upstream answered a
         # buffered completion (force_non_stream): re-synthesize SSE.
-        if completion is None:
+        if not isinstance(completion, dict):
             self.reply_error(502, "reef-client serve: upstream returned non-JSON for a streaming request")
             return exchange
-        self.client.send_response(200)
-        self.client.send_header("Content-Type", "text/event-stream")
-        self.client.send_header("Cache-Control", "no-cache")
-        self.client.send_header("Transfer-Encoding", "chunked")
-        self.client.end_headers()
-        for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
-            self.write_chunk(event.encode())
-        self.write(b"0\r\n\r\n")
+        self.send_head(200, SSE_HEAD)
+        self.write_synthesized(completion, include_usage, receipt)
         return exchange
 
-    def relay_stream(self, response: http.client.HTTPResponse) -> SSEAccumulator:
+    def relay_stream(self, response: http.client.HTTPResponse) -> tuple[SSEAccumulator, str | None]:
+        """Pass the upstream's stream to the client chunk by chunk; the accumulator that read it, and why the
+        upstream stopped before the end of its stream, or None for a whole stream."""
         if not self.sse_head_sent:
-            self.client.send_response(response.status)
-            for key, value in response.getheaders():
-                if key.lower() in _HOP_BY_HOP:
-                    continue
-                self.client.send_header(key, value)
-            self.client.send_header("Transfer-Encoding", "chunked")
-            self.client.end_headers()
+            self.send_head(response.status, end_to_end_headers(response.getheaders()))
 
         accumulator = SSEAccumulator()
+        failure = None
         while True:
-            # read1 returns what has arrived, so a streamed reply reaches the agent as it is written.
-            chunk = response.read1(16384)
+            try:
+                # read1 returns what has arrived, so a streamed reply reaches the agent as it is written.
+                chunk = response.read1(16384)
+            except UPSTREAM_ERRORS as exc:
+                failure = f"reef-client serve: the upstream stopped in its stream: {exc!r}"
+                break
             if not chunk:
                 break
             accumulator.feed(chunk)
             self.write_chunk(chunk)
         accumulator.finish()
-        return accumulator
+        return accumulator, failure
 
 
 @dataclass
@@ -415,7 +470,7 @@ class ServeConfig:
     # Session stamping: when a session is declared, stamp this header onto
     # forwarded calls for which ``stamp_when(body, method)`` is true.
     session_header: str | None = None
-    stamp_when: Callable[[dict[str, Any] | None, str], bool] = lambda body, method: method == "POST"
+    stamp_when: Callable[[dict[str, Any] | None, str], bool] = stamp_every_post
     # Static headers added to every forwarded call (client-sent values win):
     # e.g. reef's x-reef-scenario / authorization when fronting reef directly.
     extra_headers: Mapping[str, str] = field(default_factory=dict)
@@ -439,173 +494,248 @@ class ServeConfig:
             raise ValueError(f"upstream must be an http or https URL, got {self.upstream!r}")
 
 
-def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequestHandler]:
-    parsed = urlsplit(config.upstream)
-    # The upstream's path is the root of every forwarded route: ``http://host/prefix`` gets ``/prefix/v1/...``.
-    upstream_root = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
-    state: dict[str, str] = {"session_id": ""}
-    registry = SessionRegistry()
-    lock = threading.Lock()
+@dataclass
+class ServeState:
+    """What the requests of one serve-mode server share.
 
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    ``upstream_root`` is the root of every forwarded route, without a trailing slash: the upstream's own path is
+    part of it, so ``http://host/prefix`` gets ``/prefix/v1/...``. ``session_id`` is the session that ``POST
+    /_session`` declared, empty before; ``lock`` guards it. ``registry`` holds the addressable sessions.
+    """
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # quiet
-            pass
+    config: ServeConfig
+    store: CaptureStore
+    upstream_root: str
+    registry: SessionRegistry = field(default_factory=SessionRegistry)
+    session_id: str = ""
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
-        def _reply_json(self, status: int, payload: dict[str, Any]) -> None:
-            Relay(self).reply_json(status, payload)
+    def declare(self, session_id: str) -> None:
+        with self.lock:
+            self.session_id = session_id
 
-        def _route(self) -> tuple[str, str | None]:
-            """Split the request target into (forward_path, routed session id)."""
-            split = urlsplit(self.path)
-            path = split.path
-            session_id = None
-            if path.startswith(SESSION_PREFIX):
-                session_id, _, remainder = path[len(SESSION_PREFIX) :].partition("/")
-                path = "/" + remainder
-            if split.query:
-                path += f"?{split.query}"
-            return path, session_id or None
+    def declared(self) -> str:
+        with self.lock:
+            return self.session_id
 
-        def _dispatch(self) -> None:
-            forward_path, routed = self._route()
-            if routed is not None and routed not in registry:
-                self._send_error_json(404, f"unknown session {routed!r}; POST /_sessions first")
-                return
-            self._forward(forward_path, routed)
 
-        def do_POST(self) -> None:
-            if self.path == "/_session":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length) or b"{}")
-                with lock:
-                    state["session_id"] = str(body.get("id", ""))
-                self._reply_json(200, {"ok": True, "id": state["session_id"]})
-                return
-            if self.path == "/_sessions":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length) or b"{}")
-                session_id = str(body.get("id", "")).strip()
-                if not _SESSION_ID_RE.fullmatch(session_id):
-                    self._reply_json(400, {"error": {"message": "id must match [A-Za-z0-9._~-]+"}})
-                    return
-                registry.create(session_id)
-                host = self.headers.get("Host", f"{config.listen_host}:{config.listen_port}")
-                path = f"{SESSION_PREFIX}{session_id}"
-                self._reply_json(200, {"id": session_id, "path": path, "url": f"http://{host}{path}"})
-                return
-            self._dispatch()
+class RequestRefusedError(Exception):
+    """A request that the sidecar refuses itself, with the status and the message of its answer."""
 
-        def do_GET(self) -> None:
-            if self.path == "/_captures":
-                self._reply_json(200, {"turns": store.snapshot()})
-                return
-            if self.path == "/_sessions":
-                self._reply_json(200, {"sessions": registry.list()})
-                return
-            if self.path.startswith("/_sessions/") and self.path.endswith("/captures"):
-                session_id = self.path[len("/_sessions/") : -len("/captures")]
-                self._reply_json(200, {"turns": store.snapshot(session_id)})
-                return
-            self._dispatch()
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
-        def do_DELETE(self) -> None:
-            if self.path == "/_captures":
-                self._reply_json(200, {"cleared": store.clear()})
-                return
-            if self.path.startswith("/_sessions/"):
-                session_id = self.path[len("/_sessions/") :]
-                if registry.delete(session_id):
-                    self._reply_json(200, {"deleted": session_id})
-                else:
-                    self._reply_json(404, {"error": {"message": f"unknown session {session_id!r}"}})
-                return
-            self._send_error_json(404, "unknown control endpoint")
 
-        def _send_error_json(self, status: int, message: str) -> None:
-            Relay(self).reply_error(status, message)
+class ServeHandler(BaseHTTPRequestHandler):
+    """The request handler of serve mode: the control endpoints, and the relay of every other request.
 
-        def _forward(self, forward_path: str, routed_session: str | None) -> None:
-            length = int(self.headers.get("Content-Length", 0))
-            raw = self.rfile.read(length) if length else None
-            body_json: dict[str, Any] | None = None
-            if raw:
-                try:
-                    body_json = json.loads(raw)
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    body_json = None
+    ``state`` is shared by the requests of one server; ``build_handler`` makes the subclass that holds it.
+    """
 
-            client_stream = bool(body_json and body_json.get("stream") is True)
-            include_usage = bool(body_json and (body_json.get("stream_options") or {}).get("include_usage"))
+    protocol_version = "HTTP/1.1"
+    state: ServeState
 
-            forward_body = raw
-            if body_json is not None and config.force_non_stream:
-                stripped = {key: value for key, value in body_json.items() if key not in ("stream", "stream_options")}
-                forward_body = json.dumps(stripped).encode()
+    def log_message(self, format: str, *args: Any) -> None:  # quiet
+        pass
 
-            headers = {key: value for key, value in self.headers.items() if key.lower() not in _HOP_BY_HOP}
-            with lock:
-                declared = state["session_id"]
-            session_id = routed_session if routed_session is not None else declared
-            stamped = ""
-            if session_id and config.session_header and config.stamp_when(body_json, self.command):
-                headers.setdefault(config.session_header, session_id)
-                stamped = session_id
-            for name, value in config.extra_headers.items():
-                headers.setdefault(name, value)
-            if config.override_headers:
-                headers = {
-                    name: value
-                    for name, value in headers.items()
-                    if name.lower() not in {key.lower() for key in config.override_headers}
-                }
-                headers.update(config.override_headers)
-            if forward_body is not None:
-                headers["Content-Length"] = str(len(forward_body))
+    # -- requests ----------------------------------------------------------------------------------------------------
 
-            def capture(exchange: Exchange) -> None:
-                # The capture is in the store before the agent has its whole answer: a harness that reads the
-                # captures when its agent returns finds the last call.
-                if urlsplit(forward_path).path in config.capture_paths and body_json is not None:
-                    store.add(
-                        CapturedTurn(
-                            session_id=stamped,
-                            path=forward_path,
-                            status=exchange.status,
-                            request=body_json,
-                            response=exchange.response,
-                            receipt=exchange.receipt,
-                            client_stream=client_stream,
-                            duration_s=exchange.duration_s,
-                        )
-                    )
+    def do_POST(self) -> None:
+        self.handle_request()
 
-            Relay(self, timeout_s=config.timeout_s).forward(
-                self.command,
-                upstream_root + forward_path,
-                forward_body,
-                headers,
-                client_stream=client_stream,
-                include_usage=include_usage,
-                on_exchange=capture,
+    def do_GET(self) -> None:
+        self.handle_request()
+
+    def do_DELETE(self) -> None:
+        self.handle_request()
+
+    def do_PUT(self) -> None:
+        self.handle_request()
+
+    def do_PATCH(self) -> None:
+        self.handle_request()
+
+    def handle_request(self) -> None:
+        """Answer a control endpoint, else forward the request; a ``RequestRefusedError`` is the answer of either."""
+        split = urlsplit(self.path)
+        try:
+            if split.path in CONTROL_PATHS or split.path.startswith("/_sessions/"):
+                self.control(split.path)
+            else:
+                self.forward(split.path, split.query)
+        except RequestRefusedError as refusal:
+            # The body may be unread, so the connection cannot take another request: the answer says so.
+            body = json.dumps({"error": {"message": refusal.message}}).encode()
+            relay = Relay(self)
+            relay.send_head(
+                refusal.status, [("Content-Type", "application/json"), ("Connection", "close")], length=len(body)
             )
+            relay.write(body)
 
-    return Handler
+    def read_body(self) -> bytes | None:
+        """The request body, or None without one; ``RequestRefusedError`` for a length that the sidecar cannot read."""
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            raise RequestRefusedError(411, "reef-client serve reads a body by its Content-Length, not chunked")
+        declared = self.headers.get("Content-Length", "0")
+        if not declared.isdecimal():
+            raise RequestRefusedError(400, f"Content-Length must be a number, not {declared!r}")
+        return self.rfile.read(int(declared)) if int(declared) else None
+
+    def read_object(self) -> dict[str, Any]:
+        """The JSON object of the body of a control request, empty without a body; ``RequestRefusedError`` for another
+        body."""
+        try:
+            body = json.loads(self.read_body() or b"{}")
+        except ValueError as exc:  # not JSON, or not UTF-8
+            raise RequestRefusedError(400, "the body must be a JSON object") from exc
+        if not isinstance(body, dict):
+            raise RequestRefusedError(400, "the body must be a JSON object")
+        return body
+
+    # -- the control endpoints ---------------------------------------------------------------------------------------
+
+    def control(self, path: str) -> None:
+        state, reply = self.state, Relay(self).reply_json
+        route = (self.command, path)
+        if route == ("POST", "/_session"):
+            state.declare(str(self.read_object().get("id", "")))
+            reply(200, {"ok": True, "id": state.declared()})
+        elif route == ("POST", "/_sessions"):
+            session_id = str(self.read_object().get("id", "")).strip()
+            if not _SESSION_ID_RE.fullmatch(session_id):
+                raise RequestRefusedError(400, "id must match [A-Za-z0-9._~-]+")
+            state.registry.create(session_id)
+            host = self.headers.get("Host", f"{state.config.listen_host}:{state.config.listen_port}")
+            session_path = f"{SESSION_PREFIX}{session_id}"
+            reply(200, {"id": session_id, "path": session_path, "url": f"http://{host}{session_path}"})
+        elif route == ("GET", "/_sessions"):
+            reply(200, {"sessions": state.registry.list()})
+        elif route == ("GET", "/_captures"):
+            reply(200, {"turns": state.store.snapshot()})
+        elif route == ("DELETE", "/_captures"):
+            reply(200, {"cleared": state.store.clear()})
+        elif self.command == "GET" and path.startswith("/_sessions/") and path.endswith("/captures"):
+            reply(200, {"turns": state.store.snapshot(path[len("/_sessions/") : -len("/captures")])})
+        elif self.command == "DELETE" and path.startswith("/_sessions/"):
+            session_id = path[len("/_sessions/") :]
+            if not state.registry.delete(session_id):
+                raise RequestRefusedError(404, f"unknown session {session_id!r}")
+            reply(200, {"deleted": session_id})
+        else:
+            raise RequestRefusedError(404, "unknown control endpoint")
+
+    # -- the relay ---------------------------------------------------------------------------------------------------
+
+    def forward(self, path: str, query: str) -> None:
+        """Forward the request on ``path`` to the upstream, stamped with its session, and capture a model call."""
+        state, config = self.state, self.state.config
+        routed: str | None = None
+        if path.startswith(SESSION_PREFIX):
+            # ``/s/{id}/...``: the session is the routed one, and the upstream gets the path without the prefix.
+            routed, _, remainder = path[len(SESSION_PREFIX) :].partition("/")
+            path = "/" + remainder
+            if routed and routed not in state.registry:
+                raise RequestRefusedError(404, f"unknown session {routed!r}; POST /_sessions first")
+        forward_path = f"{path}?{query}" if query else path
+
+        raw = self.read_body()
+        body_json: dict[str, Any] | None = None
+        if raw:
+            with contextlib.suppress(ValueError):  # not JSON, or not UTF-8: forwarded as it is
+                decoded = json.loads(raw)
+                body_json = decoded if isinstance(decoded, dict) else None
+
+        client_stream = bool(body_json and body_json.get("stream") is True)
+        stream_options = body_json.get("stream_options") if body_json else None
+        include_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+
+        forward_body = raw
+        if body_json is not None and config.force_non_stream:
+            stripped = {key: value for key, value in body_json.items() if key not in ("stream", "stream_options")}
+            forward_body = json.dumps(stripped).encode()
+
+        session_id = routed or state.declared()
+        headers = dict(end_to_end_headers(self.headers.items()))
+        stamped = ""
+        if session_id and config.session_header and config.stamp_when(body_json, self.command):
+            headers.setdefault(config.session_header, session_id)
+            stamped = session_id
+        for name, value in config.extra_headers.items():
+            headers.setdefault(name, value)
+        # The relay reads the answer to capture it and to write it again as a stream, so the upstream must not
+        # compress it, unless the operator's ``override_headers`` say otherwise. The client's own Accept-Encoding asks
+        # for what http.client would pass on unread.
+        overridden = {name.lower() for name in config.override_headers}
+        headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in overridden and name.lower() != "accept-encoding"
+        }
+        if "accept-encoding" not in overridden:
+            headers["Accept-Encoding"] = "identity"
+        headers.update(config.override_headers)
+        if forward_body is not None:
+            headers["Content-Length"] = str(len(forward_body))
+
+        def capture(exchange: Exchange) -> None:
+            # The capture is in the store before the agent has its whole answer: a harness that reads the
+            # captures when its agent returns finds the last call.
+            if path in config.capture_paths and body_json is not None:
+                state.store.add(
+                    CapturedTurn(
+                        session_id=stamped,
+                        path=forward_path,
+                        status=exchange.status,
+                        request=body_json,
+                        response=exchange.response,
+                        receipt=exchange.receipt,
+                        client_stream=client_stream,
+                        duration_s=exchange.duration_s,
+                    )
+                )
+
+        Relay(self, timeout_s=config.timeout_s).forward(
+            self.command,
+            state.upstream_root + forward_path,
+            forward_body,
+            headers,
+            client_stream=client_stream,
+            include_usage=include_usage,
+            on_exchange=capture,
+        )
+
+
+def build_handler(config: ServeConfig, store: CaptureStore) -> type[BaseHTTPRequestHandler]:
+    """The handler class of a serve-mode server of ``config`` that captures into ``store``."""
+    parsed = urlsplit(config.upstream)
+    state = ServeState(config, store, f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}")
+    return type("Handler", (ServeHandler,), {"state": state})
+
+
+class ServeServer(ThreadingHTTPServer):
+    """The server of serve mode. An agent harness opens many connections at once, and the default backlog of 5
+    refuses the ones that arrive while the accept loop is busy."""
+
+    request_queue_size = 128
 
 
 def run(config: ServeConfig, store: CaptureStore | None = None) -> None:
     store = store or CaptureStore(config.capture_limit)
-    server = ThreadingHTTPServer((config.listen_host, config.listen_port), build_handler(config, store))
-    print(
-        f"reef-client serve listening on {config.listen_host}:{config.listen_port} -> {config.upstream}",
-        flush=True,
+    with ServeServer((config.listen_host, config.listen_port), build_handler(config, store)) as server:
+        print(
+            f"reef-client serve listening on {config.listen_host}:{config.listen_port} -> {config.upstream}",
+            flush=True,
+        )
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="reef-client serve", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    server.serve_forever()
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listen", type=int, default=29100)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--upstream", default="http://127.0.0.1:29000")
@@ -618,23 +748,24 @@ def main() -> None:
     parser.add_argument("--force-non-stream", action="store_true", help="buffer upstream; synthesize SSE for clients")
     parser.add_argument("--no-capture", action="store_true", help="disable trajectory capture")
     parser.add_argument("--timeout", type=float, default=7200.0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    stamp_when = None
+    try:
+        config = ServeConfig(
+            upstream=args.upstream,
+            listen_host=args.host,
+            listen_port=args.listen,
+            session_header=args.session_header,
+            force_non_stream=args.force_non_stream,
+            capture_paths=() if args.no_capture else ("/v1/chat/completions",),
+            timeout_s=args.timeout,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.stamp_tools_only:
-        stamp_when = lambda body, method: method == "POST" and has_tools(body)  # noqa: E731
-    config = ServeConfig(
-        upstream=args.upstream,
-        listen_host=args.host,
-        listen_port=args.listen,
-        session_header=args.session_header,
-        **({"stamp_when": stamp_when} if stamp_when else {}),
-        force_non_stream=args.force_non_stream,
-        capture_paths=() if args.no_capture else ("/v1/chat/completions",),
-        timeout_s=args.timeout,
-    )
+        config.stamp_when = stamp_tool_calls
     run(config)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

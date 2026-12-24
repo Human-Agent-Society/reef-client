@@ -1,0 +1,74 @@
+"""One HTTP call to Reef with the standard library: the request every client module of this package sends.
+
+``send`` is the single place that opens a connection, so each module refuses the same way (``ReefClientError``) and
+reads the answer the same way. ``urllib`` honors the proxy variables of the environment (``HTTPS_PROXY``,
+``NO_PROXY``).
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping
+from typing import Any
+
+from reef_client.errors import ReefClientError
+
+
+def bearer(token: str | None) -> dict[str, str]:
+    """The ``Authorization`` header of ``token``, or no header without one."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def quote(value: str) -> str:
+    """``value`` as one path segment."""
+    return urllib.parse.quote(value, safe="")
+
+
+def with_query(path: str, **query: str | int | None) -> str:
+    """``path`` with each value of ``query`` that is not None."""
+    given = urllib.parse.urlencode({name: value for name, value in query.items() if value is not None})
+    return f"{path}?{given}" if given else path
+
+
+def merged_headers(own: Mapping[str, str], extra: Mapping[str, str] | None) -> dict[str, str]:
+    """``own`` with each header of ``extra`` that ``own`` does not name, whatever its case."""
+    headers = dict(own)
+    covered = {name.lower() for name in headers}
+    headers.update({name: value for name, value in (extra or {}).items() if name.lower() not in covered})
+    return headers
+
+
+def send(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str],
+    body: Mapping[str, Any] | None = None,
+    timeout_s: float,
+) -> tuple[bytes, dict[str, str]]:
+    """Send one request and return the answer's bytes and its headers, their names in lower case.
+
+    ``body`` goes as JSON with its ``Content-Type``. An answer of 400 or more raises ``ReefClientError``; a
+    connection that fails raises the ``OSError`` of ``urllib``.
+    """
+    sent = dict(headers)
+    data = None
+    if body is not None:
+        sent.setdefault("Content-Type", "application/json")
+        data = json.dumps(dict(body)).encode()
+    request = urllib.request.Request(url, data=data, headers=sent, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            return response.read(), {name.lower(): value for name, value in response.headers.items()}
+    except urllib.error.HTTPError as exc:
+        with exc:
+            text = exc.read().decode(errors="replace")
+            raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
+
+
+def json_answer(body: bytes) -> Any:
+    """The JSON value of an answer's ``body``; an empty body is an empty object."""
+    return json.loads(body) if body else {}

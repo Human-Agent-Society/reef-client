@@ -8,9 +8,9 @@ changed.
 
 from __future__ import annotations
 
-import json
-import urllib.request
 from pathlib import Path
+
+from reef_client._http import bearer, json_answer, send
 
 SKILL_PATH = "skills/SKILL.md"
 
@@ -19,26 +19,25 @@ class SkillNotServedError(RuntimeError):
     """The scenario's harness manifest serves no ``skills/SKILL.md``."""
 
 
-def fetch_skill(url: str, scenario: str, token: str | None = None) -> tuple[str, str]:
+def fetch_skill(url: str, scenario: str, token: str | None = None, *, timeout_s: float = 30.0) -> tuple[str, str]:
     """Return (skill text, version) from the scenario's harness manifest.
 
-    ``url`` is the address of the harness routes: the harness service in a split deployment, else Reef.
+    ``url`` is the address of the harness routes: the harness service in a split deployment, else Reef. A refusal
+    raises ``ReefClientError``, as every other call of this package does.
     """
-    headers = {"x-reef-scenario": scenario}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(f"{url.rstrip('/')}/reef/harness", headers=headers)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        manifest = json.loads(response.read().decode("utf-8"))
+    headers = {"x-reef-scenario": scenario, **bearer(token)}
+    manifest = json_answer(send("GET", f"{url.rstrip('/')}/reef/harness", headers=headers, timeout_s=timeout_s)[0])
     text = manifest.get("files", {}).get(SKILL_PATH)
     if text is None:
         raise SkillNotServedError(f"scenario {scenario!r} serves no {SKILL_PATH}")
     return text, manifest.get("artifact_version", "")
 
 
-def sync_skill(url: str, scenario: str, out: Path, token: str | None = None) -> tuple[str, bool]:
+def sync_skill(
+    url: str, scenario: str, out: Path, token: str | None = None, *, timeout_s: float = 30.0
+) -> tuple[str, bool]:
     """Fetch and write the skill to ``out``; returns (version, changed)."""
-    text, version = fetch_skill(url, scenario, token)
+    text, version = fetch_skill(url, scenario, token, timeout_s=timeout_s)
     if out.exists() and out.read_text(encoding="utf-8") == text:
         return version, False
     out.parent.mkdir(parents=True, exist_ok=True)

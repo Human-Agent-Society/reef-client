@@ -64,6 +64,8 @@ RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplet
 BLOCK_TYPE_OF_DELTA = {"text_delta": "text", "thinking_delta": "thinking", "input_json_delta": "tool_use"}
 #: The delta fields of a chat chunk that ``StreamFold`` adds up by their own rules; it keeps every other field.
 FOLDED_DELTA_FIELDS = ("role", "content", "tool_calls", "reasoning_details")
+#: The fields of an Anthropic ``message_delta`` event that ``StreamFold`` reads by their own rules; it sets every other.
+MESSAGE_DELTA_FIELDS = ("type", "delta", "usage")
 #: The chunk fields that ``StreamFold`` reads by their own rules; it keeps every other one, the last value wins.
 CHUNK_FIELDS = ("id", "object", "created", "model", "choices", "usage", "reef")
 #: The choice fields that ``StreamFold`` reads by their own rules.
@@ -203,8 +205,13 @@ def frame_data(frame: bytes) -> str:
     no ``data:`` line. The frame is read as UTF-8 with invalid bytes replaced,
     as the SSE spec reads a stream.
     """
-    lines = frame.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    return "\n".join(line[len("data:") :].removeprefix(" ") for line in lines if line.startswith("data:"))
+    text = frame.decode("utf-8", errors="replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.startswith("data:") and text.endswith("\n\n") and text.count("\n") == 2:
+        # The frame of nearly every event of a model stream: one ``data:`` line and the empty line.
+        return text[6:-2] if text[5:6] == " " else text[5:-2]
+    return "\n".join([line[5:].removeprefix(" ") for line in text.split("\n") if line.startswith("data:")])
 
 
 def frame_payloads(frame: bytes) -> list[str]:
@@ -244,15 +251,29 @@ def stream_events(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
         yield decoder.finish()
 
     for frame in frames():
-        for payload in frame_payloads(frame):
-            if payload == SSE_DONE:
+        for value in frame_values(frame):
+            if isinstance(value, str):
                 return
-            try:
-                value = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                yield value
+            yield value
+
+
+def frame_values(frame: bytes) -> Iterator[dict[str, Any] | str]:
+    """What the payloads of one SSE event ``frame`` hold: each JSON object, and :data:`SSE_DONE` for the payload
+    that ends a Chat Completions stream.
+
+    A payload that is not JSON, and a value that is not an object, is skipped: a malformed event costs its own
+    content, never the stream.
+    """
+    for payload in frame_payloads(frame):
+        if payload == SSE_DONE:
+            yield SSE_DONE
+            continue
+        try:
+            value = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            yield value
 
 
 def response_events(body: str) -> list[dict[str, Any]]:
@@ -597,16 +618,22 @@ class StreamFold:
                     self.blocks[index] = dict(block)
             return
         if kind == "message_delta":
-            message = self.message if self.message is not None else {"type": "message", "role": "assistant"}
+            message: dict[str, Any] = (
+                self.message if self.message is not None else {"type": "message", "role": "assistant"}
+            )
             self.message = message
             if isinstance(event.get("delta"), dict):
                 message.update(event["delta"])
             if isinstance(event.get("usage"), dict):
-                usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
-                message["usage"] = {**usage, **event["usage"]}
-            for field, value in event.items():
-                if field not in ("type", "delta", "usage") and value is not None:
-                    message[field] = value
+                kept = message.get("usage")
+                message["usage"] = {**(kept if isinstance(kept, dict) else {}), **event["usage"]}
+            message.update(
+                {
+                    field: value
+                    for field, value in event.items()
+                    if field not in MESSAGE_DELTA_FIELDS and value is not None
+                }
+            )
             return
         index = event.get("index", 0)
         if not isinstance(index, int):
@@ -685,8 +712,8 @@ class StreamFold:
             blocks = dict(self.blocks)
             for index, parts in self.partial_json.items():
                 blocks[index] = self.with_tool_input(blocks[index], parts)
-            message = self.message if self.message is not None else {"type": "message", "role": "assistant"}
-            return {**message, "content": [summed_fields(blocks[index]) for index in sorted(blocks)]}
+            base = self.message if self.message is not None else {"type": "message", "role": "assistant"}
+            return {**base, "content": [summed_fields(blocks[index]) for index in sorted(blocks)]}
         if not self.choices and self.usage is None:
             return self.error
         choices = []
@@ -770,6 +797,7 @@ __all__ = [
     "fold_stream",
     "frame_data",
     "frame_payloads",
+    "frame_values",
     "merge_reasoning_details",
     "provider_headers",
     "response_events",

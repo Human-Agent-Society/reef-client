@@ -19,17 +19,17 @@ as a reasoning model's ``reasoning``, never reached the agent, which then sent t
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from reef_client.provider_protocol import (
     CHOICE_FIELDS,
     CHUNK_FIELDS,
     MESSAGE_EVENTS,
-    SSE_DONE,
     SSEFrameDecoder,
     StreamFold,
     added_up,
-    frame_payloads,
+    frame_values,
 )
 
 #: The message fields that carry a model's reasoning text: vLLM writes ``reasoning``, and others ``reasoning_content``.
@@ -40,7 +40,7 @@ MESSAGE_FIELDS = ("role", "content", "tool_calls")
 
 
 def synthesize_sse_events(
-    payload: dict[str, Any],
+    payload: Mapping[str, Any],
     *,
     include_usage: bool = False,
     agent_record_id: str | None = None,
@@ -65,61 +65,42 @@ def synthesize_sse_events(
     }
     events: list[str] = []
 
-    def emit(delta: dict[str, Any], index: int, finish_reason: str | None = None) -> None:
-        chunk = {**base, "choices": [{"index": index, "delta": delta, "finish_reason": finish_reason}]}
-        events.append(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
+    def emit(**fields: Any) -> None:
+        events.append(f"data: {json.dumps({**base, **fields}, ensure_ascii=False)}\n\n")
+
+    def emit_delta(delta: dict[str, Any], index: int) -> None:
+        emit(choices=[{"index": index, "delta": delta, "finish_reason": None}])
 
     for index, choice in enumerate(payload.get("choices", [])):
         message = choice.get("message") or {}
-        emit({"role": message.get("role", "assistant")}, index)
+        emit_delta({"role": message.get("role", "assistant")}, index)
         # Every field the stream has no rule for, under the upstream's own name: an agent that never receives a
         # reasoning model's thinking cannot send it back, and the model then reads a history of its own empty turns.
         for field, value in message.items():
             if field not in MESSAGE_FIELDS and value is not None and value != "":
-                emit({field: value}, index)
+                emit_delta({field: value}, index)
         content = message.get("content")
         if content:
-            emit({"content": content}, index)
+            emit_delta({"content": content}, index)
         for call_index, call in enumerate(message.get("tool_calls") or []):
             function = call.get("function") or {}
-            emit(
-                {
-                    "tool_calls": [
-                        {
-                            "index": call_index,
-                            "id": call.get("id"),
-                            "type": call.get("type", "function"),
-                            "function": {
-                                "name": function.get("name"),
-                                "arguments": function.get("arguments", ""),
-                            },
-                        }
-                    ]
-                },
-                index,
-            )
-        extra = {
-            field: value for field, value in choice.items() if field not in ("index", "message", "finish_reason")
-        }
-        chunk = {
-            **base,
-            "choices": [
-                {"index": index, "delta": {}, "finish_reason": choice.get("finish_reason", "stop"), **extra}
-            ],
-        }
-        events.append(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
+            call_delta = {
+                "index": call_index,
+                "id": call.get("id"),
+                "type": call.get("type", "function"),
+                "function": {"name": function.get("name"), "arguments": function.get("arguments", "")},
+            }
+            emit_delta({"tool_calls": [call_delta]}, index)
+        extra = {field: value for field, value in choice.items() if field not in ("index", "message", "finish_reason")}
+        emit(choices=[{"index": index, "delta": {}, "finish_reason": choice.get("finish_reason", "stop"), **extra}])
 
     rest = {field: value for field, value in payload.items() if field not in CHUNK_FIELDS}
     if rest:
-        events.append(f"data: {json.dumps({**base, 'choices': [], **rest}, ensure_ascii=False)}\n\n")
+        emit(choices=[], **rest)
     if include_usage and payload.get("usage") is not None:
-        events.append(
-            f"data: {json.dumps({**base, 'choices': [], 'usage': payload['usage']}, ensure_ascii=False)}\n\n"
-        )
+        emit(choices=[], usage=payload["usage"])
     if agent_record_id is not None:
-        events.append(
-            f"data: {json.dumps({**base, 'choices': [], 'reef': {'agent_record_id': agent_record_id}}, ensure_ascii=False)}\n\n"
-        )
+        emit(choices=[], reef={"agent_record_id": agent_record_id})
     events.append("data: [DONE]\n\n")
     return events
 
@@ -149,19 +130,13 @@ class SSEAccumulator:
         self.read_frame(self.decoder.finish())
 
     def read_frame(self, frame: bytes) -> None:
-        for payload in frame_payloads(frame):
-            if payload == SSE_DONE:
+        # A malformed event costs its own content, never the stream (``frame_values``): the relay is mid-flight to
+        # the client and the turn is still worth capturing from the events that do parse.
+        for value in frame_values(frame):
+            if isinstance(value, str):
                 self.done = True
-                continue
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError:
-                # A malformed frame costs its own content, never the stream: the
-                # relay is mid-flight to the client and the turn is still worth
-                # capturing from the frames that do parse.
-                continue
-            if isinstance(chunk, dict):
-                self._apply_chunk(chunk)
+            else:
+                self._apply_chunk(value)
 
     def _apply_chunk(self, chunk: dict[str, Any]) -> None:
         self.fold.add(chunk)

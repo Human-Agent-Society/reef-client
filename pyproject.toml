@@ -16,6 +16,8 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
 ]
 # reef_client is a client of the Reef wire protocol, not of the reef package:
 # it never imports reef, and zero dependencies is a hard requirement —
@@ -31,5 +33,58 @@ Homepage = "https://github.com/Human-Agent-Society/reef-client"
 Repository = "https://github.com/Human-Agent-Society/reef-client"
 Issues = "https://github.com/Human-Agent-Society/reef-client/issues"
 
+[project.optional-dependencies]
+# What the checks of this repository run with; the package itself has no dependency.
+dev = ["mypy", "pytest", "ruff"]
+
 [tool.setuptools]
 packages = ["reef_client"]
+
+[tool.setuptools.package-data]
+# PEP 561: the package is annotated, so a type checker reads the annotations of an installed copy.
+reef_client = ["py.typed"]
+
+# The rules of Reef's own pyproject.toml, which reads this package as a submodule.
+[tool.ruff]
+target-version = "py310"  # sync with requires-python in [project]
+line-length = 119
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes
+    "B",       # flake8-bugbear
+    "UP",      # pyupgrade
+    "C4",      # flake8-comprehensions
+    "SIM",     # flake8-simplify
+    "PIE",     # flake8-pie
+    "ISC",     # flake8-implicit-str-concat
+    "RSE",     # flake8-raise
+    "RET",     # flake8-return
+    "PERF",    # perflint
+    "N",       # pep8-naming
+    "RUF",     # ruff
+    "FURB",    # refurb
+    "S101",    # assert, which python -O removes: Reef bans it in source
+    "PLW1509", # unsafe preexec_fn
+]
+ignore = [
+    "E402",    # module-import-not-at-top-of-file
+    "E501",    # line too long: the formatter wraps code; long strings and URLs stay readable
+    "PERF203", # try-except in a loop: free since Python 3.11, and the loops here need it
+    "UP046",   # PEP 695 type parameters need Python 3.12
+    "UP047",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["FURB", "N802", "N806", "N815", "RUF043", "PERF", "RUF012", "S101", "SIM108"]
+
+[tool.mypy]
+files = ["reef_client"]
+python_version = "3.10"  # sync with requires-python in [project]
+strict_equality = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

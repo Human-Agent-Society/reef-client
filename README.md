@@ -10,10 +10,14 @@ import package is the inner [`reef_client/`](reef_client) directory:
 
 - [`client.py`](reef_client/client.py) is `ReefClient`, the
   ask/observe/report loop every example shares (see the
-  [Reef docs](https://github.com/Human-Agent-Society/reef/blob/main/docs/reference/reef-client.md)),
+  [Reef docs](https://github.com/Human-Agent-Society/reef/blob/main/docs/user-guide/connect-an-agent.rst#reef-client-python)),
   and the calls around it: `wait_ready` (until `/healthz` answers),
   `create_scenario` (idempotent: an existing scenario answers 200) and
   `record` (one record with its payload, such as the call a receipt names).
+  Its errors are in [`errors.py`](reef_client/errors.py), the check of a
+  report against the scenario's `report_schema` in
+  [`report_schema.py`](reef_client/report_schema.py), and the one HTTP call
+  that every client module sends in [`_http.py`](reef_client/_http.py).
 - [`harness.py`](reef_client/harness.py) syncs an agent's harness with Reef
   (`reef-client harness connect|run|sync|status|disconnect`): it runs the
   agent with the artifact Reef serves as a layer over the person's own
@@ -57,10 +61,11 @@ import package is the inner [`reef_client/`](reef_client) directory:
   and OpenAI-style SSE chunk streams in both directions
   (`synthesize_sse_events` / `SSEAccumulator`, which folds with `StreamFold`).
 - [`serve.py`](reef_client/serve.py) is serve mode: a local sidecar that
-  agents treat as their model endpoint (`python -m reef_client.serve`),
+  agents treat as their model endpoint (`reef-client serve`, or
+  `python -m reef_client.serve`),
   owning session stamping, trajectory capture, receipt collection, and SSE
-  passthrough/synthesis so reef-oblivious agents need no SDK. See the
-  [reference](https://github.com/Human-Agent-Society/reef/blob/main/docs/reference/reef-client.md#serve-mode-a-local-proxy-for-reef-oblivious-agents).
+  passthrough/synthesis so reef-oblivious agents need no SDK. The module's
+  own text lists its control endpoints (`reef-client serve --help`).
 
 The client and skill helpers are re-exported at the package root:
 `from reef_client import ReefClient, fetch_skill, sync_skill`. Import the
@@ -76,8 +81,11 @@ For development:
 
 ```bash
 git clone https://github.com/Human-Agent-Society/reef-client && cd reef-client
-pip install -e .
+pip install -e ".[dev]"
+ruff check . && ruff format --check reef_client && mypy && pytest
 ```
+
+The lint rules are those of Reef, which reads this repository as a submodule.
 
 The package is standard library only — copying the inner `reef_client/`
 directory into your harness works too.

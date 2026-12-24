@@ -14,19 +14,18 @@ from pathlib import Path
 import pytest
 
 from reef_client.harness import (
-    INSTALL_FILE,
     SESSION_LOCK,
     TOKEN_PLACEHOLDER,
+    INSTALL_FILE,
     HarnessInstall,
     HarnessSyncError,
     commands_root,
-    file_pattern,
     find_agent,
     install_agent,
     install_directory,
     locked,
     main,
-    read_tree,
+    synced_files,
     route_through_reef,
     split_command,
     unroute,
@@ -44,7 +43,7 @@ def test_only_the_files_the_templates_name_are_read(tmp_path: Path) -> None:
     (tmp_path / "claude" / "settings.json").write_text('{"env": {}}\n')
     (tmp_path / "claude" / "skills" / "linked").mkdir()
     (tmp_path / "claude" / "skills" / "linked" / "SKILL.md").symlink_to(tmp_path / "claude" / "settings.json")
-    assert read_tree(tmp_path, file_pattern(SYNCED)) == {
+    assert synced_files(tmp_path, SYNCED) == {
         "claude/CLAUDE.md": "Be brief.\n",
         "claude/memory/MEMORY.md": "- a note\n",
         "claude/skills/fix/SKILL.md": "skill\n",
@@ -272,7 +271,15 @@ def test_a_missing_agent_installs_its_pinned_npm_package(tmp_path: Path, monkeyp
     executable = install_agent("agent", pinned)
     prefix = tmp_path / "data" / "reef-client" / "agents" / "agent"
     assert executable == str(prefix / "node_modules" / ".bin" / "agent")
-    arguments = ["install", "--prefix", str(prefix), "--no-fund", "--no-audit", "--loglevel=error", "@acme/agent@1.2.3"]
+    arguments = [
+        "install",
+        "--prefix",
+        str(prefix),
+        "--no-fund",
+        "--no-audit",
+        "--loglevel=error",
+        "@acme/agent@1.2.3",
+    ]
     assert (prefix / "args").read_text().split() == arguments
 
 
@@ -428,3 +435,65 @@ def test_the_command_prints_a_refusal_without_the_json(tmp_path: Path, monkeypat
     harness.refusals["GET", "/reef/harness"] = (404, refusal_body("not_found", "no such route"))
     with pytest.raises(HarnessSyncError, match=r"answered 404: no such route\. If"):
         install.head()
+
+
+def test_the_record_is_private_from_its_first_byte_and_replaced_whole(tmp_path: Path) -> None:
+    install = HarnessInstall.create(tmp_path, "http://reef.invalid", "s", token="secret")
+    old_mask = os.umask(0)
+    try:
+        install.save()
+        install.record["agent"] = "/usr/bin/claude"
+        install.save()
+    finally:
+        os.umask(old_mask)
+    record = tmp_path / INSTALL_FILE
+    # Private whatever the umask, and no file of a write is left beside it.
+    assert record.stat().st_mode & 0o777 == 0o600
+    assert [path.name for path in tmp_path.iterdir()] == [INSTALL_FILE]
+    assert HarnessInstall.open(tmp_path).record == install.record
+
+
+def test_a_template_reads_no_file_outside_the_install_and_a_name_in_its_own_case(tmp_path: Path) -> None:
+    install = tmp_path / "install"
+    (install / "claude").mkdir(parents=True)
+    (install / "claude" / "claude.md").write_text("lower case\n")
+    (tmp_path / "secret.md").write_text("outside\n")
+    (install / "secret.md").write_text("inside\n")
+    # ``..`` and an absolute path match nothing, and ``CLAUDE.md`` is not ``claude.md``, on any filesystem.
+    templates = [
+        "../secret.md",
+        "claude/../../secret.md",
+        str(tmp_path / "secret.md"),
+        "./secret.md",
+        "claude/CLAUDE.md",
+    ]
+    assert synced_files(install, templates) == {}
+    assert synced_files(install, ["secret.md", "claude/{name}"]) == {
+        "claude/claude.md": "lower case\n",
+        "secret.md": "inside\n",
+    }
+
+
+def test_the_synced_files_are_found_without_reading_the_rest_of_the_install(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "claude" / "memory").mkdir(parents=True)
+    (tmp_path / "claude" / "memory" / "MEMORY.md").write_text("- a note\n")
+    (tmp_path / "claude" / "memory" / "binary.md").write_bytes(b"\xff\xfe")
+    (tmp_path / "claude" / "memory" / "deep").mkdir()
+    (tmp_path / "claude" / "memory" / "deep" / "x.md").write_text("too deep\n")
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "index.js").write_text("x")
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "secret.md").write_text("not a harness file\n")
+    (tmp_path / "claude" / "linked").symlink_to(tmp_path / "outside")
+    listed: list[str] = []
+    iterdir = Path.iterdir
+    monkeypatch.setattr(Path, "iterdir", lambda self: (listed.append(self.name), iterdir(self))[1])
+    templates = [
+        "claude/memory/{name}",
+        "claude/linked/{name}",
+        "claude/{name}/MEMORY.md",
+        "missing/{name}",
+        "x-{name}.md",
+    ]
+    assert synced_files(tmp_path, templates) == {"claude/memory/MEMORY.md": "- a note\n"}
+    assert "node_modules" not in listed and "pkg" not in listed and "outside" not in listed

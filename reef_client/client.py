@@ -2,178 +2,26 @@
 
 from __future__ import annotations
 
-import json
-import math
-import re
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-#: The text body ``"<code>: <message>"`` of some refusals. Each code of Reef in this form has two or more words, so a
-#: message that starts with one word and a colon, such as ``"tree: ..."``, names no code.
-CODED_TEXT = re.compile(r"([a-z][a-z0-9]*(?:_[a-z0-9]+)+): (.*)", re.DOTALL)
+from reef_client._http import bearer, json_answer, merged_headers, quote, send, with_query
+from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
+from reef_client.report_schema import (
+    SCHEMA_TYPE_WORDS,
+    check_schema_value,
+    first_required_path,
+    schema_type_matches,
+)
+
+#: The header of an inference answer that names its record, the receipt that a report references.
+RECEIPT_HEADER = "x-reef-agent-record-id"
 
 
-class ReefClientError(RuntimeError):
-    """The service answered with a status of 400 or more.
-
-    Values: ``status`` is the HTTP status and ``body`` the body as text. ``content_type`` is the bare mime type
-    (parameters like charset stripped), mirroring aiohttp's ``.content_type``, or None when the answer names none.
-
-    ``code`` is the machine-readable name of the refusal, such as ``model_not_ready``, or None when the body names
-    none. ``message`` is the text for a person: the message in the body, else the whole body. Act on ``code``, since
-    the message can change. ``retryable`` says whether the same request can pass later unchanged, and ``request_id``
-    is the ID that Reef logs with the refusal.
-
-    Reef answers ``{"error": {"code", "message", "retryable", "details"}, "request_id"}``. ``retryable`` and
-    ``request_id`` are None for the other bodies: those of the model routes and of an older Reef, which are plain text,
-    ``"<code>: <message>"``, ``{"error": {"message", "code"}}``, ``{"error": {"type", "message"}}``, whose ``type`` is
-    the ``code`` here, and ``{"error": "<message>"}``.
-    """
-
-    def __init__(self, status: int, body: str, content_type: str | None = None) -> None:
-        super().__init__(f"Reef service returned {status}: {body[:400]}")
-        self.status = status
-        self.body = body
-        self.content_type = content_type.split(";")[0].strip() if content_type else None
-        self.code: str | None = None
-        self.message = body
-        self.retryable: bool | None = None
-        self.request_id: str | None = None
-        self._read_body()
-
-    def _read_body(self) -> None:
-        """Set ``code``, ``message``, ``retryable`` and ``request_id`` from ``body``."""
-        try:
-            answer = json.loads(self.body)
-        except ValueError:
-            coded = CODED_TEXT.fullmatch(self.body)
-            if coded is not None:
-                self.code, self.message = coded.groups()
-            return
-        error = answer.get("error") if isinstance(answer, dict) else None
-        if isinstance(error, str):
-            self.message = error
-        if not isinstance(error, dict):
-            return
-        # A model provider can give a null or numeric code beside its type.
-        self.code = next((name for name in (error.get("code"), error.get("type")) if isinstance(name, str)), None)
-        if isinstance(error.get("message"), str):
-            self.message = error["message"]
-        if isinstance(error.get("retryable"), bool):
-            self.retryable = error["retryable"]
-        if isinstance(answer.get("request_id"), str):
-            self.request_id = answer["request_id"]
-
-
-class ReportCheckError(ReefClientError):
-    """A report that the scenario's ``report_schema`` refuses, found before the client sends it.
-
-    ``status`` is 400, the status of the same refusal from Reef, so one ``except ReefClientError`` handles both.
-    The message names the field path as Reef does, such as ``metadata.passed is required``.
-    """
-
-    def __init__(self, message: str) -> None:
-        super().__init__(400, message, "text/plain")
-        self.args = (message,)
-
-
-#: The words of each JSON Schema type in an error message.
-SCHEMA_TYPE_WORDS = {
-    "object": "an object",
-    "array": "an array",
-    "string": "a string",
-    "number": "a number",
-    "integer": "an integer",
-    "boolean": "a boolean",
-    "null": "null",
-}
-
-
-def schema_type_matches(value: Any, type_name: str) -> bool:
-    """Whether ``value``, a decoded JSON value, has the JSON Schema type ``type_name``.
-
-    A boolean is no number and no integer, and an integer is a number with an integral value, as Reef reads them.
-    """
-    if type_name == "object":
-        return isinstance(value, Mapping)
-    if type_name == "array":
-        return isinstance(value, (list, tuple))
-    if type_name == "string":
-        return isinstance(value, str)
-    if type_name == "boolean":
-        return isinstance(value, bool)
-    if type_name == "null":
-        return value is None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    if type_name == "number":
-        return True
-    if type_name == "integer":
-        return float(value).is_integer()
-    raise ValueError(f"report_schema names the unknown type {type_name!r}")
-
-
-def first_required_path(schema: Mapping[str, Any], path: str) -> str:
-    """The path of the first field that a missing value at ``path`` lacks, as Reef names it.
-
-    A missing ``metadata`` whose schema requires ``passed`` gives ``metadata.passed``.
-    """
-    required = schema.get("required") or []
-    if not required:
-        return path
-    name = required[0]
-    return first_required_path((schema.get("properties") or {}).get(name) or {}, f"{path}.{name}")
-
-
-def check_schema_value(value: Any, schema: Mapping[str, Any], path: str) -> None:
-    """Raise ``ReportCheckError`` naming ``path`` when ``value`` does not match ``schema``.
-
-    ``schema`` is a JSON Schema (draft 2020-12) of the subset that Reef's ``report_schema`` uses: ``type`` (one name
-    or a list), ``properties``, ``required``, ``additionalProperties`` (a boolean or a schema), ``items`` and
-    ``anyOf``. Other keywords, such as ``default`` and ``title``, check nothing. ``path`` is empty for the report.
-    """
-    label = path or "the report"
-    if "anyOf" in schema:
-        refusals = []
-        for option in schema["anyOf"]:
-            try:
-                check_schema_value(value, option, path)
-            except ReportCheckError as exc:
-                refusals.append(str(exc))
-            else:
-                break
-        else:
-            lead = "no component accepts this report" if not path else f"{path} matches no allowed schema"
-            raise ReportCheckError(f"{lead}: {'; '.join(refusals)}")
-    if "type" in schema:
-        type_names = [schema["type"]] if isinstance(schema["type"], str) else list(schema["type"])
-        if not any(schema_type_matches(value, type_name) for type_name in type_names):
-            words = " or ".join(SCHEMA_TYPE_WORDS[type_name] for type_name in type_names)
-            raise ReportCheckError(f"{label} must be {words}")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ReportCheckError(f"{label} must be finite")
-    if isinstance(value, Mapping):
-        properties = schema.get("properties") or {}
-        for name in schema.get("required") or []:
-            if name not in value:
-                field_path = f"{path}.{name}" if path else name
-                raise ReportCheckError(f"{first_required_path(properties.get(name) or {}, field_path)} is required")
-        extra_schema = schema.get("additionalProperties", True)
-        for name, item in value.items():
-            field_path = f"{path}.{name}" if path else str(name)
-            if name in properties:
-                check_schema_value(item, properties[name], field_path)
-            elif extra_schema is False:
-                raise ReportCheckError(f"{field_path} is not allowed")
-            elif isinstance(extra_schema, Mapping):
-                check_schema_value(item, extra_schema, field_path)
-    if isinstance(value, (list, tuple)) and isinstance(schema.get("items"), Mapping):
-        for index, item in enumerate(value):
-            check_schema_value(item, schema["items"], f"{label}[{index}]")
+def scenario_path(scenario: str, below: str = "") -> str:
+    """The path of the routes of ``scenario``, or of ``below`` it."""
+    return f"/reef/scenarios/{quote(scenario)}{below}"
 
 
 class ReefClient:
@@ -221,7 +69,7 @@ class ReefClient:
         payload: dict[str, Any] = {"name": name, **{key: value for key, value in options.items() if value is not None}}
         if not serves:
             payload["serves"] = False
-        return self._post("/reef/scenarios", name, payload)
+        return self.post("/reef/scenarios", name, payload)[0]
 
     def scenarios(self) -> list[dict[str, Any]]:
         """``GET /reef/scenarios``: one row per scenario, with ``scenario``, ``loaded`` and, when loaded, the active
@@ -233,7 +81,7 @@ class ReefClient:
 
         When the answer holds ``report_schema``, the client keeps it for ``check_report``.
         """
-        answer = self.get(f"/reef/scenarios/{urllib.parse.quote(scenario, safe='')}/contract")
+        answer = self.get(scenario_path(scenario, "/contract"))
         if "report_schema" in answer:
             self.report_schemas[scenario] = answer["report_schema"]
         return answer
@@ -252,10 +100,8 @@ class ReefClient:
         ``next_after_commit_number`` is the ``after_commit_number`` of the next page, or ``None`` on the last page.
         Reef's defaults apply to the arguments left out: 0, and 50 commits (at most 100).
         """
-        query = {"after_commit_number": after_commit_number, "limit": limit}
-        encoded = urllib.parse.urlencode({key: value for key, value in query.items() if value is not None})
-        path = f"/reef/scenarios/{urllib.parse.quote(scenario, safe='')}/commits"
-        return self.get(f"{path}?{encoded}" if encoded else path)
+        path = scenario_path(scenario, "/commits")
+        return self.get(with_query(path, after_commit_number=after_commit_number, limit=limit))
 
     def wait_for_commit(
         self,
@@ -320,8 +166,7 @@ class ReefClient:
         starts nothing. In a split deployment only the inference service answers this route, so point the client at
         the inference service there; a one-process Reef answers it at its own URL.
         """
-        path = f"/reef/scenarios/{urllib.parse.quote(scenario, safe='')}/inference/status"
-        return self.get(path if model is None else f"{path}?{urllib.parse.urlencode({'model': model})}")
+        return self.get(with_query(scenario_path(scenario, "/inference/status"), model=model))
 
     def wait_for_inference(
         self,
@@ -384,14 +229,10 @@ class ReefClient:
         artifact_version: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        return self._post(
-            path,
-            scenario,
-            payload,
-            recipe=recipe,
-            artifact_version=artifact_version,
-            extra_headers=extra_headers,
-        )
+        """POST a model call on the route ``path``, such as ``/v1/chat/completions``, and return its answer."""
+        return self.post(
+            path, scenario, payload, recipe=recipe, artifact_version=artifact_version, extra_headers=extra_headers
+        )[0]
 
     def inference_with_record(
         self,
@@ -403,17 +244,16 @@ class ReefClient:
         artifact_version: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, Any], str]:
+        """``inference``, with the receipt of the call: the record ID that a report references.
+
+        ``ReefClientError`` with status 502 when the answer names no receipt.
+        """
         body, headers = self.post(
-            path,
-            scenario,
-            payload,
-            recipe=recipe,
-            artifact_version=artifact_version,
-            extra_headers=extra_headers,
+            path, scenario, payload, recipe=recipe, artifact_version=artifact_version, extra_headers=extra_headers
         )
-        agent_record_id = headers.get("x-reef-agent-record-id")
+        agent_record_id = headers.get(RECEIPT_HEADER)
         if not agent_record_id:
-            raise ReefClientError(502, "inference response is missing x-reef-agent-record-id")
+            raise ReefClientError(502, f"inference response is missing {RECEIPT_HEADER}")
         return body, agent_record_id
 
     def report(
@@ -446,14 +286,14 @@ class ReefClient:
             payload = {"references": list(references), **payload}
         if check:
             self.check_report(scenario, payload)
-        return self._post(
+        return self.post(
             "/reef/report",
             scenario,
             payload,
             recipe=recipe,
             artifact_version=artifact_version,
             extra_headers=extra_headers,
-        )
+        )[0]
 
     def wait_ready(self, *, timeout_s: float = 600.0, interval_s: float = 5.0) -> None:
         """Return once ``GET /healthz`` answers; raise ``TimeoutError`` after ``timeout_s``.
@@ -467,16 +307,17 @@ class ReefClient:
                 self.get("/healthz")
                 return
             except (ReefClientError, OSError) as exc:
-                if time.monotonic() + interval_s > deadline:
-                    raise TimeoutError(f"{self.service_url} did not answer /healthz in {timeout_s} s") from exc
-            time.sleep(interval_s)
+                remaining_s = deadline - time.monotonic()
+                if remaining_s <= 0:
+                    raise TimeoutError(f"{self.service_url} did not answer /healthz in {timeout_s:g} s") from exc
+            # The last wait ends at the deadline, so a service that comes up late in ``timeout_s`` is still found.
+            time.sleep(min(interval_s, remaining_s))
 
     def record(self, scenario: str, record_id: str) -> dict[str, Any]:
         """``GET /reef/scenarios/{scenario}/records/{record_id}``: one record
         with its ``payload``, such as the inference that a receipt names. A
         record whose body expired raises ``ReefClientError`` with status 404."""
-        quoted = urllib.parse.quote(scenario, safe=""), urllib.parse.quote(record_id, safe="")
-        return self.get("/reef/scenarios/{}/records/{}".format(*quoted))
+        return self.get(scenario_path(scenario, f"/records/{quote(record_id)}"))
 
     def post(
         self,
@@ -495,15 +336,23 @@ class ReefClient:
         forwarding proxy capturing the ``x-reef-agent-record-id`` receipt, where
         a missing receipt is tolerated rather than an error) or that mirror
         upstream behavior. Response header names are lowercased.
+
+        Explicit arguments own the protocol headers; ``extra_headers`` only fill in what the arguments do not
+        cover, so a caller resolves a scenario or recipe override before the call.
         """
-        return self._post_with_headers(
-            path,
-            scenario,
-            payload,
-            recipe=recipe,
-            artifact_version=artifact_version,
-            extra_headers=extra_headers,
+        headers = {"Content-Type": "application/json", "x-reef-scenario": scenario, **bearer(self.token)}
+        if recipe:
+            headers["x-reef-recipe"] = recipe
+        if artifact_version:
+            headers["x-reef-artifact-version"] = artifact_version
+        body, response_headers = send(
+            "POST",
+            f"{self.service_url}{path}",
+            headers=merged_headers(headers, extra_headers),
+            body=payload,
+            timeout_s=self.timeout_s,
         )
+        return json_answer(body), response_headers
 
     def get(
         self,
@@ -518,76 +367,19 @@ class ReefClient:
         ``ReefClientError`` carries ``.status`` and ``.code``, so callers can
         distinguish a not-yet-created scenario (404) from a failed probe.
         """
-        headers: dict[str, str] = {}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        covered = {name.lower() for name in headers}
-        headers.update({name: value for name, value in (extra_headers or {}).items() if name.lower() not in covered})
-        request = urllib.request.Request(f"{self.service_url}{path}", headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                body = response.read().decode()
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
-            raise ReefClientError(exc.code, body, exc.headers.get("Content-Type")) from exc
-        return json.loads(body) if body else {}
+        headers = merged_headers(bearer(self.token), extra_headers)
+        body, _ = send("GET", f"{self.service_url}{path}", headers=headers, timeout_s=self.timeout_s)
+        return json_answer(body)
 
-    def _post(
-        self,
-        path: str,
-        scenario: str,
-        payload: Mapping[str, Any],
-        *,
-        recipe: str | None = None,
-        artifact_version: str | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> dict[str, Any]:
-        body, _ = self._post_with_headers(
-            path,
-            scenario,
-            payload,
-            recipe=recipe,
-            artifact_version=artifact_version,
-            extra_headers=extra_headers,
-        )
-        return body
 
-    def _post_with_headers(
-        self,
-        path: str,
-        scenario: str,
-        payload: Mapping[str, Any],
-        *,
-        recipe: str | None = None,
-        artifact_version: str | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> tuple[dict[str, Any], Mapping[str, str]]:
-        # Explicit arguments own the protocol headers; extra_headers only fill
-        # in what the arguments do not cover (scenario/recipe overrides must
-        # therefore be resolved by the caller before dispatch).
-        headers = {
-            "Content-Type": "application/json",
-            "x-reef-scenario": scenario,
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        if recipe:
-            headers["x-reef-recipe"] = recipe
-        if artifact_version:
-            headers["x-reef-artifact-version"] = artifact_version
-        covered = {name.lower() for name in headers}
-        headers.update({name: value for name, value in (extra_headers or {}).items() if name.lower() not in covered})
-        request = urllib.request.Request(
-            f"{self.service_url}{path}",
-            data=json.dumps(dict(payload)).encode(),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                body = response.read().decode()
-                response_headers = dict(getattr(response, "headers", {}).items())
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode(errors="replace")
-            raise ReefClientError(exc.code, body, exc.headers.get("Content-Type")) from exc
-        return (json.loads(body) if body else {}), {key.lower(): value for key, value in response_headers.items()}
+__all__ = [
+    "CODED_TEXT",
+    "RECEIPT_HEADER",
+    "SCHEMA_TYPE_WORDS",
+    "ReefClient",
+    "ReefClientError",
+    "ReportCheckError",
+    "check_schema_value",
+    "first_required_path",
+    "schema_type_matches",
+]

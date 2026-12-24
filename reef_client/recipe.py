@@ -34,16 +34,14 @@ import stat
 import tarfile
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
-from reef_client.client import ReefClientError
+from reef_client._http import bearer, json_answer, quote, send, with_query
+from reef_client.errors import ReefClientError
 
 #: Where Harbor reads the verdict of the tests.
 VERIFIER_LOGS = Path("/logs/verifier")
@@ -387,10 +385,8 @@ class Reef:
         ``created_at``, ``references``, ``artifact_id`` and, for a report, ``score``; ``record`` reads its payload."""
         after: int | None = after_sequence
         while after is not None:
-            query = {"after_sequence": after, "limit": RECORD_PAGE, "request_type": request_type}
-            page = self.request(
-                "GET", "/records?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-            )
+            query = with_query("/records", after_sequence=after, limit=RECORD_PAGE, request_type=request_type)
+            page = self.request("GET", query)
             yield from page["records"]
             after = page.get("next_after_sequence")
 
@@ -433,7 +429,9 @@ class Reef:
             unknown = sorted(set(item) - {"agent_record_id", *RECORD_CHOICES})
             if unknown and "sequence" not in item:
                 # Not a record as Reef gives it, which has a sequence: the script wrote each key.
-                raise ValueError(f"a record of register_set names {', '.join(RECORD_CHOICES)}, not {', '.join(unknown)}")
+                raise ValueError(
+                    f"a record of register_set names {', '.join(RECORD_CHOICES)}, not {', '.join(unknown)}"
+                )
             chosen = {name: item[name] for name in RECORD_CHOICES if item.get(name) is not None}
             listed.append(
                 {"record": str(item["agent_record_id"]), **chosen} if chosen else str(item["agent_record_id"])
@@ -498,8 +496,7 @@ class Reef:
         ``name`` and its ``splits``, the splits in which the scenario uses it."""
         after: int | None = 0
         while after is not None:
-            query = urllib.parse.urlencode({"benchmark": benchmark, "after": after})
-            page = self.request("GET", f"/tasks?{query}")
+            page = self.request("GET", with_query("/tasks", benchmark=benchmark, after=after))
             yield from page["tasks"]
             after = page.get("next")
 
@@ -533,15 +530,16 @@ class Reef:
             else dict(item)
             for item in sets
         ]
-        body: dict[str, Any] = {"key": key, "sets": selectors}
-        for name, value in (
-            ("objective", objective),
-            ("parameters", parameters),
-            ("train_from", train_from),
-            ("text", text),
-        ):
-            if value is not None:
-                body[name] = dict(value) if isinstance(value, Mapping) else value
+        body = {
+            "key": key,
+            "sets": selectors,
+            **only_given(
+                objective=objective,
+                parameters=None if parameters is None else dict(parameters),
+                train_from=train_from,
+                text=text,
+            ),
+        }
         self.request("POST", "/train", body)
         return self.training(key)
 
@@ -590,20 +588,21 @@ class Reef:
             if agent is None:
                 raise ValueError("harness_kwargs goes with harness")
             agent["kwargs"] = dict(harness_kwargs)
-        body: dict[str, Any] = {"key": key, "rollouts_per_task": rollouts_per_task}
-        for name, value in (
-            ("artifact_id", artifact_id),
-            ("component", component),
-            ("harness", agent),
-            ("model", model),
-            ("benchmark", benchmark.name if isinstance(benchmark, TaskSet) else benchmark),
-            ("collection", collection),
-            ("task_names", None if task_names is None else list(task_names)),
-            ("max_concurrent_rollouts", max_concurrent_rollouts),
-            ("max_failed_fraction", max_failed_fraction),
-        ):
-            if value is not None:
-                body[name] = value
+        body = {
+            "key": key,
+            "rollouts_per_task": rollouts_per_task,
+            **only_given(
+                artifact_id=artifact_id,
+                component=component,
+                harness=agent,
+                model=model,
+                benchmark=benchmark.name if isinstance(benchmark, TaskSet) else benchmark,
+                collection=collection,
+                task_names=None if task_names is None else list(task_names),
+                max_concurrent_rollouts=max_concurrent_rollouts,
+                max_failed_fraction=max_failed_fraction,
+            ),
+        }
         self.request("POST", "/evaluations", body)
         return self.evaluation(key)
 
@@ -732,29 +731,19 @@ class Reef:
     def request(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Call the round route ``path`` with the round token and return its JSON answer; ``ReefClientError`` for an
         answer of 400 or more."""
-        answer = self.fetch(method, path, body)
-        return json.loads(answer) if answer else {}
+        return json_answer(self.fetch(method, path, body))
 
     def fetch(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> bytes:
         """``request`` for a route whose answer is not JSON: the bytes of the answer."""
-        headers = {"Authorization": f"Bearer {self.token}"}
-        data = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(dict(body)).encode()
-        request = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            raise ReefClientError(
-                exc.code, exc.read().decode(errors="replace"), exc.headers.get("Content-Type")
-            ) from exc
+        answer, _ = send(
+            method, f"{self.api_url}{path}", headers=bearer(self.token), body=body, timeout_s=self.timeout_s
+        )
+        return answer
 
 
-def quote(value: str) -> str:
-    """``value`` as one path segment."""
-    return urllib.parse.quote(value, safe="")
+def only_given(**values: Any) -> dict[str, Any]:
+    """``values`` without those that are None: the options of a request that the caller set."""
+    return {name: value for name, value in values.items() if value is not None}
 
 
 def trajectory_set_of(made: Mapping[str, Any]) -> TrajectorySet:
@@ -769,8 +758,7 @@ def trajectory_set_of(made: Mapping[str, Any]) -> TrajectorySet:
 
 def evaluation_path(key: str, below: str = "", **query: str | int | None) -> str:
     """The path of the evaluation ``key``, or of ``below`` it, with each value of ``query`` that is not None."""
-    given = urllib.parse.urlencode({name: value for name, value in query.items() if value is not None})
-    return f"/evaluations/{quote(key)}{below}" + (f"?{given}" if given else "")
+    return with_query(f"/evaluations/{quote(key)}{below}", **query)
 
 
 #: What ``wait_until_ended`` reads.
@@ -855,17 +843,18 @@ def unpack_task(archive: bytes, target: Path) -> Path:
         # The directory appears with all its files or not at all.
         with tempfile.TemporaryDirectory(prefix=".reef-task-", dir=target) as work:
             for member in members:
-                path = Path(work) / member.name
+                extracted = Path(work) / member.name
                 if member.isdir():
-                    path.mkdir(parents=True, exist_ok=True)
+                    extracted.mkdir(parents=True, exist_ok=True)
                     continue
-                path.parent.mkdir(parents=True, exist_ok=True)
+                extracted.parent.mkdir(parents=True, exist_ok=True)
                 source = tar.extractfile(member)
-                assert source is not None  # a regular file has content
-                with source, path.open("wb") as copy:
+                if source is None:
+                    raise ValueError(f"the archive entry {member.name!r} has no content")
+                with source, extracted.open("wb") as copy:
                     shutil.copyfileobj(source, copy)
                 if member.mode & 0o111:
-                    path.chmod(path.stat().st_mode | 0o111)
+                    extracted.chmod(extracted.stat().st_mode | 0o111)
             (Path(work) / directory.name).rename(directory)
     return directory
 
