@@ -28,6 +28,7 @@ def schema_type_matches(value: Any, type_name: str) -> bool:
     """Whether ``value``, a decoded JSON value, has the JSON Schema type ``type_name``.
 
     A boolean is no number and no integer, and an integer is a number with an integral value, as Reef reads them.
+    ``OverflowError`` for the type ``integer`` and an integer that no float holds, such as ``10**309``.
     """
     if type_name == "object":
         return isinstance(value, Mapping)
@@ -44,8 +45,9 @@ def schema_type_matches(value: Any, type_name: str) -> bool:
     if type_name == "number":
         return True
     if type_name == "integer":
-        # Not ``float(value)``: an integer too large for a float is an integer still.
-        return isinstance(value, int) or value.is_integer()
+        # ``OverflowError`` for an integer that no float holds: Reef refuses such a number, and reads this error
+        # to do so (``check_schema_value``).
+        return float(value).is_integer()
     raise ValueError(f"report_schema names the unknown type {type_name!r}")
 
 
@@ -67,6 +69,10 @@ def check_schema_value(value: Any, schema: Mapping[str, Any], path: str) -> None
     ``schema`` is a JSON Schema (draft 2020-12) of the subset that Reef's ``report_schema`` uses: ``type`` (one name
     or a list), ``properties``, ``required``, ``additionalProperties`` (a boolean or a schema), ``items`` and
     ``anyOf``. Other keywords, such as ``default`` and ``title``, check nothing. ``path`` is empty for the report.
+
+    ``OverflowError`` when a field that the schema calls an integer holds an integer that no float holds. Reef
+    catches it and refuses the report, so it stays the error of this function: ``ReefClient.check_report`` raises
+    ``ReportCheckError`` for it, in Reef's words.
     """
     label = path or "the report"
     if "anyOf" in schema:

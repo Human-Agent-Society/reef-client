@@ -216,7 +216,13 @@ class ReefClient:
             )
         schema = self.report_schemas[scenario]
         if schema is not None:
-            check_schema_value(payload, schema, "")
+            try:
+                check_schema_value(payload, schema, "")
+            except OverflowError:
+                # Reef's own refusal of such a report, which names no field.
+                raise ReportCheckError(
+                    "a field that the schema calls an integer holds a number that is too large"
+                ) from None
 
     # -- the protocol ------------------------------------------------------------------------------------------------
 
