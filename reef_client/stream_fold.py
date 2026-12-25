@@ -403,8 +403,11 @@ class StreamFold:
             if isinstance(event.get("delta"), dict):
                 message.update(event["delta"])
             if isinstance(event.get("usage"), dict):
+                # The counts of a ``message_delta`` are totals, so each replaces the one before. One that is null
+                # is one that the event does not give: the count of ``message_start`` stays.
                 kept = message.get("usage")
-                message["usage"] = {**(kept if isinstance(kept, dict) else {}), **event["usage"]}
+                given = {name: count for name, count in event["usage"].items() if count is not None}
+                message["usage"] = {**(kept if isinstance(kept, dict) else {}), **given}
             message.update(
                 {
                     field: value
@@ -426,6 +429,7 @@ class StreamFold:
                 delta_type = delta.get("type")
                 block_type = BLOCK_TYPE_OF_DELTA.get(delta_type, "text") if isinstance(delta_type, str) else "text"
                 block = self.blocks[index] = {"type": block_type}
+            replaces = delta.get("type") == "signature_delta"
             for field, value in delta.items():
                 if field == "type" or value is None:
                     continue
@@ -433,6 +437,10 @@ class StreamFold:
                     self.partial_json.setdefault(index, []).append(value)
                 elif field == "citation":
                     add_to_field(block, "citations", [value])
+                elif replaces:
+                    # The signature of a thinking block comes whole, and a later one is the signature: Anthropic's
+                    # own accumulator sets it, where it adds the text of every other delta.
+                    block[field] = value
                 else:
                     add_to_field(block, field, value)
         elif kind == "content_block_stop" and index in self.partial_json:
