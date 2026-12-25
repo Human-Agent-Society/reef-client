@@ -48,9 +48,10 @@ class InferenceStream:
     A route can answer a call that asked for a stream with one JSON body. The stream then has no events, and
     ``completion`` is that body.
 
-    The connection is closed when the last event was read, at ``close``, and at the end of a ``with`` block: leave
-    the block early, or call ``close``, to stop a call whose answer is no longer wanted. The client's ``timeout_s``
-    bounds each wait for more of the stream, not the stream as a whole.
+    The stream is closed when the last event was read, at ``close``, and at the end of a ``with`` block: leave
+    the block early, or call ``close``, to stop a call whose answer is no longer wanted. A stream that was read to
+    its end leaves its connection for the next call of the client; one that was left early closes it. The client's
+    ``timeout_s`` bounds each wait for more of the stream, not the stream as a whole.
     """
 
     def __init__(self, response: Any, headers: dict[str, str]) -> None:
@@ -95,6 +96,12 @@ class InferenceStream:
                     yield from self.read_frame(frame)
                 if not chunk:
                     break
+            if self.done and not self.closed:
+                # A chat stream is read up to its ``[DONE]``; the end of the body comes with it and is read here,
+                # so the connection is kept for the next call.
+                drain = getattr(self.response, "drain", None)
+                if drain is not None:
+                    drain()
         finally:
             self.close()
 
