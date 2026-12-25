@@ -90,7 +90,10 @@ import package is the inner [`reef_client/`](reef_client) directory:
   thinks, and each write to the agent leaves at once (`TCP_NODELAY`). It
   relays `HEAD` and `OPTIONS` too, a `HEAD` without a body. A client that
   takes none of its answer for `--send-timeout SECONDS` (60 by default) counts
-  as gone: the call is still captured, and its thread is free. A call takes
+  as gone: the call is still captured, and its thread is free. Told to stop
+  with SIGTERM, as a container does it, it takes no new connection and
+  answers the calls in progress before it ends, for `--stop-grace SECONDS`
+  at most (30 by default). A call takes
   the upstream connection that the call before left open, so it pays no TCP
   or TLS handshake; a connection that has waited `--upstream-idle SECONDS`
   (30 by default, 0 for a connection per call) is closed, and a `POST` that
