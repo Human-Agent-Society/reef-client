@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
@@ -360,6 +361,33 @@ def test_a_skill_is_written_once_and_over_a_file_that_is_not_its_text(tmp_path) 
         # A file that is not UTF-8 is another text: it is written over, where it raised ``UnicodeDecodeError``.
         out.write_bytes(b"\xff\xfe old")
         assert sync_skill(url, "s", out) == ("v3", True) and sync_skill(url, "s", out) == ("v3", False)
+        # The file is replaced in one step: an agent that has the old one open reads the old one to its end, and
+        # no part of a write is left beside it.
+        out.write_text("old text\n", encoding="utf-8")
+        out.chmod(0o640)
+        with out.open(encoding="utf-8") as held:
+            assert sync_skill(url, "s", out) == ("v3", True)
+            assert held.read() == "old text\n"
+        assert out.read_text(encoding="utf-8") == "# Skill\nBe brief. \u00e9\n"
+        assert out.stat().st_mode & 0o777 == 0o640 and [each.name for each in out.parent.iterdir()] == ["SKILL.md"]
+        # A link stays a link, and the file that it names gets the text.
+        linked = tmp_path / "agent" / "SKILL.md"
+        linked.parent.mkdir()
+        out.write_text("old text\n", encoding="utf-8")
+        linked.symlink_to(out)
+        assert sync_skill(url, "s", linked) == ("v3", True)
+        assert linked.is_symlink() and out.read_text(encoding="utf-8") == "# Skill\nBe brief. \u00e9\n"
+        # A write that fails leaves the file of before and nothing else.
+        out.write_text("old text\n", encoding="utf-8")
+        out.parent.chmod(0o500)
+        try:
+            if not os.access(out.parent, os.W_OK):  # root writes where the mode forbids it
+                with pytest.raises(OSError):
+                    sync_skill(url, "s", out)
+                assert out.read_text(encoding="utf-8") == "old text\n"
+        finally:
+            out.parent.chmod(0o700)
+        assert [each.name for each in out.parent.iterdir()] == ["SKILL.md"]
     finally:
         server.shutdown()
         server.server_close()
