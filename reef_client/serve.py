@@ -22,6 +22,9 @@ for the hand-rolled version this subsumes):
   sidecar reads the rest of the upstream's answer, captures the call, and
   frees its thread, where it would otherwise wait for as long as the
   client's connection stays open.
+* **A stop that lets calls finish** — on SIGTERM the server takes no new
+  connection and answers the calls in progress, for ``--stop-grace SECONDS``
+  at most (30 by default), before the process ends.
 * **One connection to the upstream for many calls** — a call takes the
   connection that the call before left open, so it costs no TCP or TLS
   handshake; one that has waited ``--upstream-idle SECONDS`` (30 by default)
@@ -60,10 +63,11 @@ import contextlib
 import ipaddress
 import json
 import re
+import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -179,6 +183,8 @@ class ServeConfig:
     # (``reef_client.upstream.UpstreamPool``); None opens a connection for each call. Keep it below the time after
     # which the upstream closes a connection that waits.
     upstream_idle_s: float | None = 30.0
+    # The seconds that ``run`` waits, once it is told to stop, for the requests in progress to be answered.
+    stop_grace_s: float = 30.0
 
     def __post_init__(self) -> None:
         if not self.upstream:
@@ -189,6 +195,8 @@ class ServeConfig:
             raise ValueError("send_timeout_s must be positive")
         if self.capture_bytes is not None and self.capture_bytes <= 0:
             raise ValueError("capture_bytes must be positive")
+        if self.stop_grace_s < 0:
+            raise ValueError("stop_grace_s must be non-negative")
         if self.upstream_idle_s is not None and self.upstream_idle_s <= 0:
             raise ValueError("upstream_idle_s must be positive")
         if urlsplit(self.upstream).scheme not in ("http", "https"):
@@ -203,6 +211,7 @@ class ServeState:
     part of it, so ``http://host/prefix`` gets ``/prefix/v1/...``. ``session_id`` is the session that ``POST
     /_session`` declared, empty before; ``lock`` guards it. ``registry`` holds the addressable sessions. ``pool``
     holds the connections to the upstream between two calls, and is None when each call opens its own.
+    ``in_progress`` counts the requests that are being answered, for a server that stops (``wait_until_idle``).
     """
 
     config: ServeConfig
@@ -212,6 +221,26 @@ class ServeState:
     session_id: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
     pool: UpstreamPool | None = None
+    in_progress: int = 0
+    idle: threading.Condition = field(default_factory=threading.Condition)
+
+    @contextlib.contextmanager
+    def answering(self) -> Iterator[None]:
+        """Count one request as in progress for as long as the block runs."""
+        with self.idle:
+            self.in_progress += 1
+        try:
+            yield
+        finally:
+            with self.idle:
+                self.in_progress -= 1
+                if not self.in_progress:
+                    self.idle.notify_all()
+
+    def wait_until_idle(self, timeout_s: float) -> bool:
+        """Wait until no request is in progress, ``timeout_s`` seconds at most; whether none is."""
+        with self.idle:
+            return self.idle.wait_for(lambda: not self.in_progress, timeout_s)
 
     def declare(self, session_id: str) -> None:
         with self.lock:
@@ -274,6 +303,10 @@ class ServeHandler(BaseHTTPRequestHandler):
 
     def handle_request(self) -> None:
         """Answer a control endpoint, else forward the request; a ``RequestRefusedError`` is the answer of either."""
+        with self.state.answering():
+            self.answer_request()
+
+    def answer_request(self) -> None:
         split = urlsplit(self.path)
         self.body_read = False
         try:
@@ -571,8 +604,45 @@ def run(config: ServeConfig, store: CaptureStore | None = None) -> None:
                 file=sys.stderr,
                 flush=True,
             )
-        with contextlib.suppress(KeyboardInterrupt):
+        serve_until_stopped(server, config.stop_grace_s)
+
+
+def serve_until_stopped(server: ThreadingHTTPServer, grace_s: float) -> None:
+    """Serve until Ctrl-C or SIGTERM, then let the requests in progress finish, ``grace_s`` seconds at most.
+
+    SIGTERM is how a container and a supervisor stop a process. Its default ends the process at once, in the middle
+    of every answer that is on its way to an agent. Here the server takes no new connection from then on, and the
+    calls that an agent already waits for are answered before the process ends, as other servers have it
+    (uvicorn's graceful shutdown). A second SIGTERM ends the process as the first did before. The handler of
+    before is back when this returns. Off the main thread, where no handler can be set, only Ctrl-C stops it.
+    """
+    state: ServeState | None = getattr(server.RequestHandlerClass, "state", None)
+    stopping = threading.Event()
+
+    def stop(_number: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)  # a second one ends the process at once
+        stopping.set()
+        # ``shutdown`` waits for the loop of ``serve_forever``, which this very thread runs.
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    before = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        before = signal.signal(signal.SIGTERM, stop)
+    try:
+        try:
             server.serve_forever()
+        except KeyboardInterrupt:
+            return
+        if stopping.is_set() and state is not None and not state.wait_until_idle(grace_s):
+            print(
+                f"reef-client serve: {state.in_progress} calls were still in progress {grace_s:g} s after the stop",
+                file=sys.stderr,
+                flush=True,
+            )
+    finally:
+        if on_main_thread:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL if before is None else before)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -615,6 +685,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         "(default: the last 10000 turns, whatever their size)",
     )
     parser.add_argument(
+        "--stop-grace",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="when told to stop (SIGTERM), wait this long for the calls in progress to be answered (default 30)",
+    )
+    parser.add_argument(
         "--upstream-idle",
         type=float,
         default=30.0,
@@ -637,6 +714,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             send_timeout_s=args.send_timeout or None,
             upstream_idle_s=args.upstream_idle or None,
             capture_bytes=args.capture_bytes,
+            stop_grace_s=args.stop_grace,
         )
     except ValueError as exc:
         parser.error(str(exc))
