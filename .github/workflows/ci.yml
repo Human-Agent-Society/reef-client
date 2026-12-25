@@ -1,7 +1,7 @@
 name: CI
 
 # The checks of every change: lint, types, and the tests on each Python the package supports. The package has no
-# dependency, so the tests need only pytest.
+# dependency, so the tests need only pytest. A last job runs the tests of Reef that use the package.
 
 on:
   push:
@@ -51,3 +51,44 @@ jobs:
           uv pip install -e . pytest
       - name: Test
         run: .venv/bin/python -m pytest -q
+
+  # Reef's own tests of what it uses of this package, against this change. Reef reads the package as a submodule at a
+  # pinned commit, so its CI sees a change here only when the pin moves: a change that Reef cannot take was found
+  # then, after it had merged. This job finds it before.
+  #
+  # A failure names what Reef has to change in the pull request that moves its pin: write that in the pull request
+  # here. It does not always mean that the change is wrong. A page of Reef lists the signatures of the recipe
+  # script API, for example, so a new parameter fails that page's test until the page names it.
+  reef:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: reef-client
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Human-Agent-Society/reef
+          persist-credentials: false
+          path: reef
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # The setup of Reef's development guide, with this checkout in place of the submodule.
+      - name: Install Reef with this package
+        working-directory: reef
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]" -e ../reef-client
+      - name: Test what Reef uses of the package
+        working-directory: reef
+        env:
+          # As Reef's own runs: its tests of Git do not read the settings of the machine.
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_SYSTEM: /dev/null
+        run: |
+          .venv/bin/python -c "import reef_client; print(reef_client.__file__)"
+          # Each test file that names the package, and the two directories that are about it.
+          mapfile -t files < <(
+            grep -rl --include='test_*.py' reef_client tests | grep -v -e '^tests/harness/' -e '^tests/reef_client/'
+          )
+          .venv/bin/python -m pytest "${files[@]}" tests/harness tests/reef_client -n 4 -q -p no:cacheprovider
