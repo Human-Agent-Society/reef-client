@@ -247,3 +247,30 @@ def test_a_later_signature_replaces_and_a_null_count_keeps_the_one_of_the_start(
     assert message is not None
     assert message["content"] == [{"type": "thinking", "thinking": "ab", "signature": "second"}]
     assert message["usage"] == {"input_tokens": 9, "cache_read_input_tokens": 0, "output_tokens": 7}
+
+
+def test_the_log_probabilities_of_a_refusal_add_up_as_those_of_the_content_do() -> None:
+    """A model that refuses streams the tokens of its refusal under ``logprobs.refusal``, with ``content`` null.
+    The fold kept the tokens of the last chunk alone."""
+    completion = accumulated(
+        chunk({"role": "assistant", "content": None, "refusal": ""}),
+        chunk({"refusal": "I can"}, logprobs={"content": None, "refusal": [{"token": "I can", "logprob": -0.1}]}),
+        chunk({"refusal": "not"}, logprobs={"content": None, "refusal": [{"token": "not", "logprob": -0.2}]}),
+        chunk({}, finish_reason="stop"),
+    )
+    choice = completion["choices"][0]  # type: ignore[index]
+    assert choice["message"]["refusal"] == "I cannot"
+    assert choice["logprobs"] == {
+        "content": None,
+        "refusal": [{"token": "I can", "logprob": -0.1}, {"token": "not", "logprob": -0.2}],
+    }
+    # Both lists in one stream add up each on its own, and a null beside a list that has added up leaves it.
+    both = accumulated(
+        chunk({"content": "a"}, logprobs={"content": [{"token": "a"}], "refusal": None}),
+        chunk({"refusal": "x"}, logprobs={"content": None, "refusal": [{"token": "x"}]}),
+        chunk({"content": "b"}, logprobs={"content": [{"token": "b"}], "refusal": None}),
+    )
+    assert both["choices"][0]["logprobs"] == {  # type: ignore[index]
+        "content": [{"token": "a"}, {"token": "b"}],
+        "refusal": [{"token": "x"}],
+    }

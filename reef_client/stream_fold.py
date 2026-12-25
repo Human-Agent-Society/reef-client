@@ -95,37 +95,43 @@ class FieldSum(StreamedField):
         return self.parts[0]
 
 
+#: The lists of a choice's ``logprobs`` that a stream sends in pieces: the tokens of the content, and those of a refusal.
+LOGPROB_LISTS = ("content", "refusal")
+
+
 class LogprobsSum(StreamedField):
     """The ``logprobs`` of a streamed choice.
 
-    Values: while each value is an object with a ``content`` list, the lists add up and each other key keeps its last
-    value. A value without such a list, or the first one with it, replaces what was there, by the rule of
-    :class:`FieldSum`.
+    Values: while each value is an object with a list under one of ``LOGPROB_LISTS``, each of those lists adds up
+    and each other key keeps its last value; a null where a list has added up leaves the list. A value without such
+    a list, or the first one with it, replaces what was there, by the rule of :class:`FieldSum`.
     Purpose: a choice of a :class:`StreamFold` keeps its ``logprobs`` in one.
     """
 
     def __init__(self) -> None:
-        #: The last value of each key, and the sum of the ``content`` lists, or None while the value is ``other``.
+        #: The last value of each key, and the sum of each list, or None while the value is ``other``.
         self.fields: dict[str, Any] = {}
-        self.content: FieldSum | None = None
-        #: The sum of the values without a ``content`` list since the last one with it.
+        self.lists: dict[str, FieldSum] | None = None
+        #: The sum of the values without a list since the last one with it.
         self.other = FieldSum()
 
     def add(self, value: Any) -> None:
-        if isinstance(value, dict) and isinstance(value.get("content"), list):
-            if self.content is None:
-                self.fields, self.content, self.other = {}, FieldSum(), FieldSum()
+        if isinstance(value, dict) and any(isinstance(value.get(name), list) for name in LOGPROB_LISTS):
+            if self.lists is None:
+                self.fields, self.lists, self.other = {}, {}, FieldSum()
             self.fields.update(value)
-            self.content.add(value["content"])
+            for name in LOGPROB_LISTS:
+                if isinstance(value.get(name), list):
+                    self.lists.setdefault(name, FieldSum()).add(value[name])
         else:
-            self.content = None
+            self.lists = None
             self.other.add(value)
 
     @property
     def value(self) -> Any:
-        if self.content is None:
+        if self.lists is None:
             return self.other.value
-        return {**self.fields, "content": self.content.value}
+        return {**self.fields, **{name: total.value for name, total in self.lists.items()}}
 
 
 def added_up(kept: Any, value: Any) -> Any:
@@ -225,7 +231,7 @@ class StreamFold:
       their index or id (:class:`ReasoningDetails`). Every other delta
       field keeps its own name: text adds up, another value replaces the one
       before it. Each other field of a choice adds up the same way, lists too
-      (``token_ids``), and ``logprobs.content`` adds up. Each other field of a
+      (``token_ids``), and the lists of ``logprobs`` add up. Each other field of a
       chunk keeps its last value.
     - **OpenAI Responses events.** The response of the terminal event
       (``response.completed``, ``response.incomplete`` or ``response.failed``).
