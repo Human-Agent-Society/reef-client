@@ -5,6 +5,6 @@ not installed, and reading the metadata costs an import of tens of milliseconds.
 number, and a test compares the two.
 """
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 __all__ = ["__version__"]
