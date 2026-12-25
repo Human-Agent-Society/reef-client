@@ -18,6 +18,38 @@ def chunk(delta: dict[str, object], **choice: object) -> dict[str, object]:
     return {"id": "c1", "model": "m", "choices": [{"index": 0, "delta": delta, "finish_reason": None, **choice}]}
 
 
+def test_an_object_delta_field_adds_up_its_parts() -> None:
+    audio = [
+        chunk({"role": "assistant", "content": None, "audio": {"id": "audio_1", "transcript": "Hel"}}),
+        chunk({"audio": {"transcript": "lo"}}),
+        chunk({"audio": {"data": "AAAA"}}),
+        chunk({"audio": {"data": "BBBB"}}),
+        chunk({"audio": {"expires_at": 1700000000}}),
+        chunk({}, finish_reason="stop"),
+    ]
+    function_call = [
+        chunk({"role": "assistant", "content": None, "function_call": {"name": "get_weather", "arguments": ""}}),
+        chunk({"function_call": {"arguments": '{"city":'}}),
+        chunk({"function_call": {"arguments": '"Paris"}'}}),
+        chunk({}, finish_reason="function_call"),
+    ]
+
+    audio_response = fold_stream(audio)
+    call_response = fold_stream(function_call)
+
+    assert audio_response is not None and call_response is not None
+    assert audio_response["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "",
+        "audio": {"id": "audio_1", "transcript": "Hello", "data": "AAAABBBB", "expires_at": 1700000000},
+    }
+    assert call_response["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "",
+        "function_call": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+    }
+
+
 def test_a_chat_stream_folds_its_tool_calls() -> None:
     response = fold_stream(
         [
