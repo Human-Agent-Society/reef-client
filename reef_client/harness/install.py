@@ -404,7 +404,8 @@ class HarnessInstall:
         an earlier session still runs; a sync that cannot finish keeps the files, and the agent runs on them. The send
         after the agent writes its report to ``SYNC_LOG``, which the next run prints, so the terminal is back at once.
         While the agent runs, this process holds ``SESSION_LOCK`` shared, so no sync writes a file under the agent,
-        and ignores Ctrl-C, which the agent handles.
+        and ignores Ctrl-C, which the agent handles. A signal that asks this process to end is passed to the agent
+        (``run_passing_signals``), so the session ends with it and its changes are still sent.
         """
         log = self.directory / SYNC_LOG
         with locked(self.directory / SYNC_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as free:
@@ -435,7 +436,7 @@ class HarnessInstall:
         try:
             argv = [agent, *command["args"], *agent_args]
             with locked(self.directory / SESSION_LOCK, fcntl.LOCK_SH):
-                status = subprocess.run(argv, env={**os.environ, **layer_env}, check=False).returncode
+                status = run_passing_signals(argv, {**os.environ, **layer_env})
         finally:
             signal.signal(signal.SIGINT, interrupt)
         # A send that ended during the session moved the record on disk.
@@ -453,6 +454,46 @@ class HarnessInstall:
         # An agent that a signal ended has the status that a shell gives such a command, 128 and the signal: the
         # negative number of ``subprocess`` would leave this command as another status.
         return status if status >= 0 else 128 - status
+
+
+#: The signals that ask a process to end, which ``run_passing_signals`` passes to the agent.
+PASSED_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+def run_passing_signals(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    """Run ``argv`` and return its status as ``subprocess`` gives it, passing each of ``PASSED_SIGNALS`` that this
+    process gets on to it.
+
+    A signal that ends this process alone would leave the agent running with nothing that holds the session lock
+    and nothing that sends its changes afterwards: what stops a command, such as ``kill`` or a supervisor, signals
+    the process that it started and not the agent below it. So the signal goes to the agent, this process waits
+    for it as before, and ends in its own way after it. The handlers of before are back when the agent has ended.
+    """
+    got: list[int] = []
+    agent: subprocess.Popen[bytes] | None = None
+
+    def pass_on(number: int, _frame: object) -> None:
+        got.append(number)
+        if agent is not None:
+            with contextlib.suppress(ProcessLookupError):
+                agent.send_signal(number)
+
+    before = {number: signal.signal(number, pass_on) for number in PASSED_SIGNALS}
+    try:
+        agent = subprocess.Popen(argv, env=dict(env))
+        try:
+            # One that came between the handlers and the start had no agent to go to.
+            for number in got:
+                agent.send_signal(number)
+            return agent.wait()
+        except BaseException:
+            agent.kill()
+            agent.wait()
+            raise
+    finally:
+        for number, handler in before.items():
+            # None is a handler that was not set from Python, which cannot be set back from it.
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
 def failure_text(exc: ReefClientError | OSError) -> str:

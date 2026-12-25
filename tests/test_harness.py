@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import threading
 import time
 from collections.abc import Iterator
@@ -603,6 +604,39 @@ def test_an_agent_that_a_signal_ended_has_the_status_of_a_shell(running, monkeyp
     install, _, _ = running
     monkeypatch.setenv("AGENT_DOES", "kill -TERM $$")
     assert HarnessInstall.open(install.directory).run([]) == 128 + 15
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT])
+def test_a_signal_that_ends_the_command_ends_the_agent_and_the_session_is_still_sent(
+    running, monkeypatch, capfd, tmp_path: Path, number: signal.Signals
+) -> None:
+    """What stops a command signals the process that it started. That signal used to end the command alone: the
+    agent ran on with nothing that held the session lock, and what it had changed was never sent."""
+    install, _, _ = running
+    started, ended = tmp_path / "started", tmp_path / "ended"
+    memory = install.directory / "claude" / "CLAUDE.md"
+    monkeypatch.setenv(
+        "AGENT_DOES",
+        f"trap 'echo changed >> {memory}; touch {ended}; exit 7' TERM HUP QUIT; touch {started}; sleep 30 & wait $!",
+    )
+
+    def stop_the_command() -> None:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(os.getpid(), number)
+
+    before = {each: signal.getsignal(each) for each in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)}
+    stopper = threading.Thread(target=stop_the_command)
+    stopper.start()
+    try:
+        status = HarnessInstall.open(install.directory).run([])
+    finally:
+        stopper.join()
+    # The agent got the signal, ended in its own way, and the command went on to send what the session changed.
+    assert status == 7 and ended.exists()
+    assert "sending claude/CLAUDE.md to Reef in the background" in capfd.readouterr().err
+    assert {each: signal.getsignal(each) for each in before} == before
 
 
 def test_a_run_sends_what_the_session_changed_and_the_next_run_says_so(running, monkeypatch, capfd) -> None:
