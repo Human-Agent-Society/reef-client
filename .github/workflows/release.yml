@@ -6,6 +6,11 @@ name: Release
 #
 # The build and the publish are two jobs: only the publish job can ask for the
 # identity token that PyPI trusts, and it runs no code of this repository.
+#
+# After the publish, a third job makes the GitHub release of the tag, with notes
+# from the titles of the merged pull requests. Edit them there when a release
+# needs more. It is the only job that can write to the repository, and it runs
+# no code of it either.
 
 on:
   push:
@@ -57,3 +62,22 @@ jobs:
           path: dist/
       - name: Publish
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A release that someone already made for the tag keeps its notes.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "The release of $TAG exists."
+          else
+            gh release create "$TAG" --verify-tag --title "reef-client ${TAG#v}" --generate-notes
+          fi
