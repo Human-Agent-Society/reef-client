@@ -272,10 +272,23 @@ def listener() -> Iterator[socket.socket]:
         yield server
 
 
+#: Both ends of each connection that ``connected`` made in the test at hand, for ``no_open_ends`` to close.
+ENDS: list[http.client.HTTPConnection | socket.socket] = []
+
+
+@pytest.fixture(autouse=True)
+def no_open_ends() -> Iterator[None]:
+    yield
+    while ENDS:
+        ENDS.pop().close()
+
+
 def connected(listener: socket.socket) -> tuple[http.client.HTTPConnection, socket.socket]:
     connection = http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1], timeout=5)
     connection.connect()
-    return connection, listener.accept()[0]
+    peer = listener.accept()[0]
+    ENDS.extend((connection, peer))
+    return connection, peer
 
 
 def test_the_pool_gives_the_connection_that_waited_the_shortest_time(listener: socket.socket) -> None:

@@ -301,7 +301,9 @@ def test_serve_captures_a_call_on_a_route_with_a_query() -> None:
             response.read()
     finally:
         proxy.shutdown()
+        proxy.server_close()
         upstream.shutdown()
+        upstream.server_close()
 
     [turn] = store.snapshot()
     assert turn["path"] == "/v1/messages?beta=true"

@@ -154,6 +154,7 @@ def open_answer(
             # made without a response has none.
             if exc.fp is not None:
                 settle(exc.fp)
+                exc.close()  # the error holds its response as an open file of its own
         location = exc.headers.get("Location")
         if 300 <= exc.code < 400 and location:
             text = (

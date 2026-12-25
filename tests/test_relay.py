@@ -104,7 +104,8 @@ def post(port: int, path: str, payload: dict) -> tuple[int, str, bytes]:
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, response.headers.get("Content-Type", ""), response.read()
     except urllib.error.HTTPError as error:
-        return error.code, error.headers.get("Content-Type", ""), error.read()
+        with error:
+            return error.code, error.headers.get("Content-Type", ""), error.read()
 
 
 def exchange(count: int) -> Exchange:
@@ -155,7 +156,9 @@ def test_a_server_forwards_with_its_own_route_headers_and_upstream_path():
         assert len(Gateway.exchanges) == 3
     finally:
         gateway.shutdown()
+        gateway.server_close()
         upstream.shutdown()
+        upstream.server_close()
 
 
 def test_an_upstream_that_does_not_answer_is_a_502_exchange_with_its_error():
@@ -172,6 +175,7 @@ def test_an_upstream_that_does_not_answer_is_a_502_exchange_with_its_error():
         assert refused.error is not None
     finally:
         gateway.shutdown()
+        gateway.server_close()
 
 
 def test_serve_mode_forwards_to_the_path_of_its_upstream():
@@ -192,7 +196,9 @@ def test_serve_mode_forwards_to_the_path_of_its_upstream():
         assert store.snapshot()[-1]["response"] == "rate limited"
     finally:
         proxy.shutdown()
+        proxy.server_close()
         upstream.shutdown()
+        upstream.server_close()
 
 
 class SlowStore(CaptureStore):
@@ -215,4 +221,6 @@ def test_a_capture_is_in_the_store_when_the_client_has_its_answer():
             assert len(store.snapshot()) == count
     finally:
         proxy.shutdown()
+        proxy.server_close()
         upstream.shutdown()
+        upstream.server_close()

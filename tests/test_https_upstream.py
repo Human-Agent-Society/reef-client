@@ -69,6 +69,7 @@ def test_an_https_upstream_opens_a_tls_connection(monkeypatch):
         again = _post(proxy.server_address[1])
     finally:
         proxy.shutdown()
+        proxy.server_close()
     assert opened == [("https", ("api.example.test", None))] * 2
     assert answer.startswith(b"HTTP/1.1 502") and again.startswith(b"HTTP/1.1 502")
     # One set of TLS settings for every call, which checks the upstream's certificate and its name: the certificates
@@ -93,6 +94,7 @@ def test_an_http_upstream_keeps_a_plain_connection(monkeypatch):
         _post(proxy.server_address[1])
     finally:
         proxy.shutdown()
+        proxy.server_close()
     assert opened == ["http"]
 
 

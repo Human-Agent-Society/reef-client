@@ -177,6 +177,7 @@ def rounds(tmp_path: Path, monkeypatch) -> Iterator[tuple[FakeRounds, Reef]]:
         yield fake, Reef.from_env()
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_the_helper_reads_its_round_and_pages_through_the_records(rounds) -> None:

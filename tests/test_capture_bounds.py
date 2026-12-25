@@ -153,6 +153,7 @@ def test_the_sidecar_bounds_its_captures_and_says_what_it_dropped() -> None:
         assert [kept["request"]["n"] for kept in captures["turns"]] == [3, 4] and captures["dropped"] == 3
         assert call("DELETE", "/_captures") == {"cleared": 2}
         assert call("GET", "/_captures") == {"turns": [], "dropped": 0}
+        connection.close()
     finally:
         server.shutdown()
         server.server_close()
