@@ -206,7 +206,9 @@ def sidecar() -> Iterator[tuple[int, CaptureStore, int]]:
         yield server.server_address[1], store, upstream.server_address[1]
     finally:
         server.shutdown()
+        server.server_close()
         upstream.shutdown()
+        upstream.server_close()
 
 
 def post(port: int, path: str, body: bytes) -> bytes:

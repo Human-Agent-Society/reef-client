@@ -90,3 +90,11 @@ warn_redundant_casts = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A socket or a file that is left for the collector to close fails the test that it turns up in. The package keeps
+# connections open on purpose, and one that nothing closes is a defect that shows nowhere else.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+    # ``harness run`` starts the send of a session's changes as a process that outlives it, and waits for none.
+    "ignore:subprocess \\d+ is still running:ResourceWarning",
+]

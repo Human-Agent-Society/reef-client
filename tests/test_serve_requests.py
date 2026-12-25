@@ -71,7 +71,9 @@ def proxy() -> Iterator[tuple[int, CaptureStore]]:
         yield server.server_address[1], store
     finally:
         server.shutdown()
+        server.server_close()
         upstream.shutdown()
+        upstream.server_close()
 
 
 def call(port: int, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None):
@@ -215,7 +217,9 @@ def test_an_override_of_accept_encoding_is_the_only_one_the_upstream_gets() -> N
         assert call(server.server_address[1], "POST", "/v1/chat/completions", b"{}", headers)[0] == 200
     finally:
         server.shutdown()
+        server.server_close()
         upstream.shutdown()
+        upstream.server_close()
     sent = _Upstream.seen[-1][2]
     assert (sent["accept-encoding"], sent["authorization"]) == ("br", "Bearer owner")
 
@@ -518,7 +522,9 @@ def test_a_header_that_the_request_names_in_another_case_is_not_added_again() ->
         assert call(port, "POST", "/v1/chat/completions", REQUEST, {"Content-Type": "application/json"})[0] == 200
     finally:
         server.shutdown()
+        server.server_close()
         upstream.shutdown()
+        upstream.server_close()
     first, second = (seen[2] for seen in _Upstream.seen[-2:])
     assert (first["x-session-id"], first["x-team"], first["x-added"]) == ("mine", "ours", "yes")
     assert (second["x-session-id"], second["x-team"], second["x-added"]) == ("declared", "default", "yes")

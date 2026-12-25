@@ -190,6 +190,7 @@ def test_standalone_command_uploads_and_resumes_without_server_dependencies(tmp_
                 assert [len(batch) for batch in received] == [2, 2, 1]
         finally:
             server.shutdown()
+            server.server_close()
             worker.join(timeout=5)
 
 
