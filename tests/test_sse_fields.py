@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
+from reef_client.stream_fold import StreamFold
 
 
 def frame(chunk: dict[str, object]) -> bytes:
@@ -210,3 +211,39 @@ def test_a_synthesized_stream_carries_every_field_of_the_choice_and_of_the_compl
     accumulator.finish()
 
     assert accumulator.completion == payload
+
+
+def test_a_later_signature_replaces_and_a_null_count_keeps_the_one_of_the_start() -> None:
+    """As Anthropic's own accumulator has it: the signature of a thinking block comes whole, so a second one is the
+    signature and is not added to the first; and a count of ``message_delta`` that is null leaves the count of
+    ``message_start``, where one that is given replaces it."""
+    fold = StreamFold()
+    for event in (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": {"input_tokens": 9, "cache_read_input_tokens": 4, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "a"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "first"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "b"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "second"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 7, "input_tokens": None, "cache_read_input_tokens": 0},
+        },
+        {"type": "message_stop"},
+    ):
+        fold.add(event)
+    message = fold.response
+    assert message is not None
+    assert message["content"] == [{"type": "thinking", "thinking": "ab", "signature": "second"}]
+    assert message["usage"] == {"input_tokens": 9, "cache_read_input_tokens": 0, "output_tokens": 7}
