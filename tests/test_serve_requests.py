@@ -148,7 +148,7 @@ def test_every_method_is_forwarded_and_a_control_path_takes_a_query(proxy) -> No
         assert call(port, method, "/v1/files/f1")[0] == 200
         assert _Upstream.seen[-1][:2] == (method, "/v1/files/f1")
     status, answer = call(port, "GET", "/_captures?since=0")
-    assert (status, json.loads(answer)) == (200, {"turns": []})
+    assert (status, json.loads(answer)) == (200, {"turns": [], "dropped": 0})
     # A control path answers only its own methods, and any other path is the upstream's, also one that starts alike.
     assert call(port, "PUT", "/_captures")[0] == 404
     assert call(port, "DELETE", "/_sessions/nobody")[0] == 404
