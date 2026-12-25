@@ -3,11 +3,14 @@
 The skill component of the ``reef_client`` SDK, standard library only. It
 reads the scenario's harness manifest (``GET /reef/harness``), extracts
 ``skills/SKILL.md``, and can write it to a local path only when the content
-changed.
+changed, in one step.
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
 from pathlib import Path
 
 from reef_client._http import bearer, json_answer, send
@@ -47,5 +50,28 @@ def sync_skill(
     except UnicodeDecodeError:  # a file at ``out`` that is not UTF-8 is another text, not an error
         pass
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="utf-8")
+    replace_text(out, text)
     return version, True
+
+
+def replace_text(path: Path, text: str) -> None:
+    """Put ``text`` at ``path`` in one step, so that a reader sees the file of before or the new one, and never a
+    part of it: an agent reads its skill while a sync writes it. The file keeps the mode that it had, or gets the
+    mode of a new file. A link at ``path`` stays a link, and the file that it names is the one replaced."""
+    path = Path(os.path.realpath(path))
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mask = os.umask(0)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
