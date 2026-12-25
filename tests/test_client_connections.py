@@ -38,6 +38,7 @@ class Reef(BaseHTTPRequestHandler):
     connections = 0
     requests: list[tuple[str, str]] = []
     drop_next = False
+    held = threading.Event()
 
     def log_message(self, *_args: Any) -> None:
         pass
@@ -67,6 +68,22 @@ class Reef(BaseHTTPRequestHandler):
             kind = "text/event-stream"
             count = json.loads(body).get("events", 2)
             payload = (f"data: {json.dumps(CHUNK)}\n\n" * count + "data: [DONE]\n\n").encode()
+            after = json.loads(body).get("after")
+            if after is not None:
+                # As Reef sends a stream: in chunks, with the end of the body after the ``[DONE]``. ``after`` is what
+                # the stub does there: it ends the body at once, sends more first, or holds the connection open.
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"%X\r\n%b\r\n" % (len(payload), payload))
+                if after == "more":
+                    self.wfile.write(b"%X\r\n%b\r\n" % (100000, b": " + b"x" * 99996 + b"\n\n"))
+                if after == "open":
+                    self.wfile.flush()
+                    type(self).held.wait(10)
+                self.wfile.write(b"0\r\n\r\n")
+                return
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
@@ -350,3 +367,34 @@ def test_a_pool_that_is_cleared_keeps_what_comes_back_and_a_closed_one_does_not(
         third = connected()
         pool.give(third)
         assert second.sock is None and third.sock is None and len(pool) == 0
+
+
+def test_a_chunked_stream_that_was_read_to_its_done_leaves_the_connection(reef: ReefClient) -> None:
+    """Reef ends the body right after the ``[DONE]``, where the reader of the events has stopped. The stream reads
+    that end, so the next call has the connection."""
+    for _ in range(3):
+        with reef.inference_stream("s", "/v1/chat/completions", {"model": "m", "after": "end"}) as stream:
+            assert list(stream) == [CHUNK, CHUNK]
+        assert stream.done and len(_redirects.POOL) == 1
+    assert reef.inference_status("s") == STATUS and Reef.connections == 1
+
+
+def test_a_stream_whose_sender_holds_the_connection_open_ends_at_done_and_keeps_none(reef: ReefClient) -> None:
+    Reef.held.clear()
+    try:
+        start = time.perf_counter()
+        with reef.inference_stream("s", "/v1/chat/completions", {"model": "m", "after": "open"}) as stream:
+            assert list(stream) == [CHUNK, CHUNK]
+        # The stream waited a moment for the end of the body, not the client's five seconds.
+        assert time.perf_counter() - start < 2 and stream.closed
+        assert len(_redirects.POOL) == 0
+    finally:
+        Reef.held.set()
+    assert reef.inference_status("s") == STATUS and Reef.connections == 2
+
+
+def test_a_stream_with_much_after_its_done_keeps_no_connection(reef: ReefClient) -> None:
+    with reef.inference_stream("s", "/v1/chat/completions", {"model": "m", "after": "more"}) as stream:
+        assert list(stream) == [CHUNK, CHUNK]
+    assert len(_redirects.POOL) == 0
+    assert reef.inference_status("s") == STATUS and Reef.connections == 2

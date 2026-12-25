@@ -76,6 +76,30 @@ class OpenAnswer:
     def read1(self, size: int = -1) -> bytes:
         return self.response.read1(size)
 
+    def drain(self, within_s: float = 0.05, limit: int = 65536) -> None:
+        """Read what is left of the body when it comes at once, so that ``close`` can keep the connection.
+
+        For a reader that stops at the last thing it needs, such as the ``[DONE]`` of a stream: the end of the body
+        nearly always arrived with it, unread. The read waits ``within_s`` seconds and takes ``limit`` bytes at
+        most; a body that has more, or a sender that keeps the connection open without ending it, leaves the answer
+        short of its end, and ``close`` then closes the connection as before."""
+        sock = getattr(getattr(self.response, "kept_connection", None), "sock", None)
+        if sock is None or self.closed:
+            return
+        try:
+            before = sock.gettimeout()
+            sock.settimeout(within_s)
+            try:
+                while limit > 0:
+                    piece = self.response.read1(limit)
+                    if not piece:
+                        break
+                    limit -= len(piece)
+            finally:
+                sock.settimeout(before)
+        except Exception:  # a timeout, a body that is cut, a connection that is gone: the answer is not whole
+            return
+
     def close(self) -> None:
         if not self.closed:
             self.closed = True
