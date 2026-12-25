@@ -167,6 +167,9 @@ def test_json_nested_too_deep_is_text_that_is_not_json() -> None:
     assert (error.status, error.code) == (500, None)
 
 
+#: Levels of nesting that ``json.loads`` does not read. Python 3.14 bounds them by the size of the stack: with one of
+#: 16 MB, it can read 100,000.
+LEVELS = 500_000
 #: An event that ends a Responses stream, as a line of the data of another event.
 INNER = b'{"type": "response.completed"}'
 
@@ -184,11 +187,21 @@ def as_data(*lines: bytes) -> bytes:
         (b"[" + b"9" * 4301 + b",", INNER, b"]"),
         (b"[" + b"9" * 50_000 + b",", INNER, b"]"),
         (b'{"n": -' + b"9" * 5000 + b",", b'"event":', INNER, b"}"),
-        (b"[" * 100_000, INNER, b"]" * 100_000),
-        (b'{"a":' * 100_000 + b"[", INNER, b"]" + b"}" * 100_000),
-        (b"[" * 100_000 + b'"]\\"[",', INNER, b"]" * 100_000),
+        (b"[" * LEVELS, INNER, b"]" * LEVELS),
+        (b'{"a":' * LEVELS + b"[", INNER, b"]" + b"}" * LEVELS),
+        (b"[" * LEVELS + b'"]\\"[",', INNER, b"]" * LEVELS),
+        (b"", b"[" * LEVELS, INNER, b"]" * LEVELS + b" ", b""),
     ],
-    ids=["4300 digits", "4301 digits", "50000 digits", "object", "deep array", "deep object", "bracket in a string"],
+    ids=[
+        "4300 digits",
+        "4301 digits",
+        "50000 digits",
+        "object",
+        "deep array",
+        "deep object",
+        "bracket in a string",
+        "empty lines around a deep array",
+    ],
 )
 def test_a_line_inside_one_json_value_that_python_does_not_read_is_no_event(lines: tuple[bytes, ...]) -> None:
     frame = as_data(*lines)
@@ -201,10 +214,13 @@ def test_a_line_inside_one_json_value_that_python_does_not_read_is_no_event(line
     [
         (b'{"n": ' + b"9" * 5000 + b"}", INNER),
         (b"[" + b"9" * 5000 + b"]", INNER),
-        (b"[" * 100_000 + b"]" * 100_000, INNER),
-        (b"[" * 100_000, INNER),
-        (b"[" * 100_000, INNER, b"}" * 100_000),
-        (b"[" * 100_000 + b'"', INNER, b'"' + b"]" * 100_000),
+        (b"[" * LEVELS + b"]" * LEVELS, INNER),
+        (b"[" * LEVELS, INNER),
+        (b"[" * LEVELS, INNER, b"}" * LEVELS),
+        (b"[" * LEVELS + b'"', INNER, b'"' + b"]" * LEVELS),
+        (b"[" * LEVELS + b'"\\', b'",', INNER, b"]" * LEVELS),
+        (b"[" * LEVELS + b"]" * LEVELS + b" {", INNER, b"}"),
+        (b"[" * LEVELS, INNER, b"]" * LEVELS + b" x"),
     ],
     ids=[
         "long integer",
@@ -213,6 +229,9 @@ def test_a_line_inside_one_json_value_that_python_does_not_read_is_no_event(line
         "deep and open",
         "closed by other brackets",
         "string",
+        "line end after a backslash in a string",
+        "second value after the deep one",
+        "text after the deep value",
     ],
 )
 def test_values_on_their_own_lines_are_read_line_by_line_beside_one_that_python_does_not_read(

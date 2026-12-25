@@ -175,39 +175,43 @@ def frame_data(frame: bytes) -> str:
 
 
 def spans_its_lines(data: str) -> bool:
-    """Whether ``data`` of several lines is one array or object by its brackets alone: each line end is inside it,
-    and its last bracket closes it.
+    """Whether ``data`` is one array or object by its brackets alone: it starts with a bracket, and the bracket that
+    closes that one is its end. Blanks and empty lines around the value do not count, as in ``json.loads``.
 
     It reads no value, so it answers for text that is nested deeper than ``json.loads`` goes. A bracket in a string
-    does not count, and a line end in a string says no: a JSON string holds none.
+    does not count, and a line end in a string says no: a JSON string holds none, not even after a backslash.
     """
+    text = data.strip(" \t\n\r")
+    if not text.startswith(("[", "{")):
+        return False
     closers: list[str] = []
     in_string = False
     escaped = -1
-    for match in STRUCTURE.finditer(data):
+    for match in STRUCTURE.finditer(text):
         at = match.start()
-        if at == escaped:
+        character = text[at]
+        if character == "\n":
+            if in_string:
+                return False
+        elif at == escaped:
             continue
-        character = data[at]
-        if in_string:
+        elif in_string:
             if character == "\\":
                 escaped = at + 1
             elif character == '"':
                 in_string = False
-            elif character == "\n":
-                return False
         elif character == '"':
             in_string = True
-        elif character == "\n":
-            if not closers:
-                return False
         elif character == "[":
             closers.append("]")
         elif character == "{":
             closers.append("}")
-        elif character != "\\" and (not closers or closers.pop() != character):
-            return False
-    return not closers and not in_string
+        elif character != "\\":
+            if closers.pop() != character:
+                return False
+            if not closers:
+                return at == len(text) - 1
+    return False
 
 
 def frame_payloads(frame: bytes) -> list[str]:
