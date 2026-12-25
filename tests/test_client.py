@@ -286,7 +286,10 @@ def test_the_opener_handles_what_the_standard_one_does_for_http_and_https():
             if kind not in ("data", "file", "ftp")
         }
         named = (
-            str(kinds).replace("SameOriginRedirects", "HTTPRedirectHandler").replace("HTTPSAtFirstUse", "HTTPSHandler")
+            str(kinds)
+            .replace("SameOriginRedirects", "HTTPRedirectHandler")
+            .replace("HTTPSAtFirstUse", "HTTPSHandler")
+            .replace("KeptHTTP", "HTTPHandler")
         )
         assert named == str(expected), table
 

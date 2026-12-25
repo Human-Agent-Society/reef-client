@@ -152,6 +152,12 @@ for step in range(3):
   that training made and that activated an artifact, so the scenario serves
   a new version. `operation=None` and `require_activated=False` widen the
   match. It raises `TimeoutError` after `timeout_s`.
+- The client keeps its connection to Reef for the next call, so a call
+  after the first pays no TCP or TLS handshake. A connection that Reef
+  closed while it waited is not used; a read that still meets one is sent
+  again, and a call with a body (`report`, a model call) raises
+  `urllib.error.URLError` and is never sent twice. A call through a proxy
+  has a connection of its own, as before.
 - A wait sits out a Reef that restarts. Once one read was answered,
   `wait_for_commit`, `wait_for_inference` and the `wait` and
   `wait_evaluation` of a recipe script read on through a connection that

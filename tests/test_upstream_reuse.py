@@ -194,7 +194,7 @@ def test_a_post_that_a_closing_upstream_may_have_taken_is_not_sent_twice(sidecar
     assert sidecar.call("POST", "/v1/drop-next")[0] == 200
     status, body = sidecar.call()
     assert status == 502
-    assert "did not send it again" in json.loads(body)["error"]["message"]
+    assert "was not sent again" in json.loads(body)["error"]["message"]
     assert [path for _, path in Upstream.requests] == ["/v1/drop-next", "/v1/chat/completions (dropped)"]
     # The connection is gone, and the call after it is answered on a new one.
     assert sidecar.call()[0] == 200
@@ -212,7 +212,7 @@ def test_a_stream_whose_head_went_out_early_ends_with_an_error_event_when_the_ke
 ) -> None:
     assert sidecar.call("POST", "/v1/drop-next")[0] == 200
     status, body = sidecar.call(stream=True)
-    assert status == 200 and b"did not send it again" in body
+    assert status == 200 and b"was not sent again" in body
     assert len(Upstream.requests) == 2
 
 
@@ -392,13 +392,13 @@ def test_the_time_that_an_upstream_names_for_a_waiting_connection(header: str | 
 
 def test_a_connection_waits_no_longer_than_its_upstream_keeps_it(sidecar: Sidecar) -> None:
     assert sidecar.pool is not None
-    before = time.monotonic()
+    before = time.perf_counter()
     assert sidecar.call("POST", "/v1/keep/5")[0] == 200
     until = sidecar.pool.waiting[0][0]
     assert 3.9 <= until - before <= 4.5  # a second less than the upstream said, and not the pool's 30
     assert sidecar.call("POST", "/v1/keep/600")[0] == 200
     assert Upstream.connections == 1
-    assert sidecar.pool.waiting[0][0] - time.monotonic() <= 30.0  # never longer than the pool's own time
+    assert sidecar.pool.waiting[0][0] - time.perf_counter() <= 30.0  # never longer than the pool's own time
     # An upstream that keeps a connection for a second keeps it for no time that a call can count on.
     assert sidecar.call("POST", "/v1/keep/1")[0] == 200
     assert len(sidecar.pool) == 0

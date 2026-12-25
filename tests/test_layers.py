@@ -20,6 +20,7 @@ ALLOWED = {
     "__init__": {"_version", "client", "skill"},
     "__main__": {"harness", "record_import", "serve"},
     "_http": {"_redirects", "errors", "headers"},
+    "_redirects": {"upstream"},
     "headers": {"_version"},
     "report_schema": {"errors"},
     # ``_http`` loads ``_redirects``, and ``urllib.request`` with it, at the first call that is sent.

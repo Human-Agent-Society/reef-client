@@ -62,6 +62,34 @@ def send(
         return response.read(), answered
 
 
+class OpenAnswer:
+    """The answer of ``open_answer``: what a caller reads of a response, and a ``close`` that leaves the connection
+    for the next call when the answer was read to its end (``reef_client._redirects.settle``)."""
+
+    def __init__(self, response: Any) -> None:
+        self.response = response
+        self.closed = False
+
+    def read(self, size: int | None = None) -> bytes:
+        return self.response.read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.response.read1(size)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            from reef_client._redirects import settle
+
+            settle(self.response)
+
+    def __enter__(self) -> OpenAnswer:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        self.close()
+
+
 def open_answer(
     method: str,
     url: str,
@@ -69,9 +97,12 @@ def open_answer(
     headers: Mapping[str, str],
     body: Mapping[str, Any] | None = None,
     timeout_s: float,
-) -> tuple[Any, dict[str, str]]:
-    """``send`` up to the head of the answer: the open response, whose body the caller reads and which it closes,
-    and the headers. For an answer that is read as it arrives; it raises what ``send`` raises."""
+) -> tuple[OpenAnswer, dict[str, str]]:
+    """``send`` up to the head of the answer: the open answer, whose body the caller reads and which it closes,
+    and the headers. For an answer that is read as it arrives; it raises what ``send`` raises.
+
+    The connection stays open for the next call to the same address when the answer was read to its end
+    (``reef_client._redirects``), so a client that calls again pays no handshake."""
     if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         raise ValueError(f"the address of Reef must start with http:// or https://, not {url!r}")
     sent = dict(headers)
@@ -86,22 +117,27 @@ def open_answer(
     from urllib.error import HTTPError
     from urllib.request import Request
 
-    from reef_client._redirects import opener
+    from reef_client._redirects import opener, settle
 
     request = Request(url, data=data, headers=sent, method=method)
     try:
         response = opener().open(request, timeout=timeout_s)
     except HTTPError as exc:
-        with exc:
+        try:
             text = exc.read().decode(errors="replace")
-            location = exc.headers.get("Location")
-            if 300 <= exc.code < 400 and location:
-                text = (
-                    f"redirected to {location}, which the client does not follow for a {method} or to another "
-                    "address: give the client the address that answers"
-                )
-            raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
-    return response, {name.lower(): value for name, value in response.headers.items()}
+        finally:
+            # The connection of a refusal that was read whole is kept as any other. A refusal that ``urllib``
+            # made without a response has none.
+            if exc.fp is not None:
+                settle(exc.fp)
+        location = exc.headers.get("Location")
+        if 300 <= exc.code < 400 and location:
+            text = (
+                f"redirected to {location}, which the client does not follow for a {method} or to another "
+                "address: give the client the address that answers"
+            )
+        raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
+    return OpenAnswer(response), {name.lower(): value for name, value in response.headers.items()}
 
 
 #: The seconds for which a wait reads on while no read is answered, when it is told no other number.
