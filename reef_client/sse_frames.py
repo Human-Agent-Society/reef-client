@@ -20,6 +20,8 @@ SSE_DONE = "[DONE]"
 NOT_JSON = (ValueError, RecursionError)
 #: The scanner of ``json.loads``: the value at the start of a text, and where it ends.
 SCAN = json.JSONDecoder().raw_decode
+#: The characters that decide where an array, an object or a string of JSON text begins and ends, and the line end.
+STRUCTURE = re.compile(r'["\\\[\]{}\n]')
 
 
 class SSEFrameDecoder:
@@ -172,6 +174,42 @@ def frame_data(frame: bytes) -> str:
     return "\n".join([line[5:].removeprefix(" ") for line in text.split("\n") if line.startswith("data:")])
 
 
+def spans_its_lines(data: str) -> bool:
+    """Whether ``data`` of several lines is one array or object by its brackets alone: each line end is inside it,
+    and its last bracket closes it.
+
+    It reads no value, so it answers for text that is nested deeper than ``json.loads`` goes. A bracket in a string
+    does not count, and a line end in a string says no: a JSON string holds none.
+    """
+    closers: list[str] = []
+    in_string = False
+    escaped = -1
+    for match in STRUCTURE.finditer(data):
+        at = match.start()
+        if at == escaped:
+            continue
+        character = data[at]
+        if in_string:
+            if character == "\\":
+                escaped = at + 1
+            elif character == '"':
+                in_string = False
+            elif character == "\n":
+                return False
+        elif character == '"':
+            in_string = True
+        elif character == "\n":
+            if not closers:
+                return False
+        elif character == "[":
+            closers.append("]")
+        elif character == "{":
+            closers.append("}")
+        elif character != "\\" and (not closers or closers.pop() != character):
+            return False
+    return not closers and not in_string
+
+
 def frame_payloads(frame: bytes) -> list[str]:
     """The payloads of one SSE event ``frame``: its data, or each line of its data when the data is not one JSON value.
 
@@ -180,14 +218,22 @@ def frame_payloads(frame: bytes) -> list[str]:
     event, one on each data line, so data of several lines that is not one
     JSON value is read line by line. A payload may be :data:`SSE_DONE` or text
     that is not JSON; the caller decides what it skips.
+
+    One JSON value that ``json.loads`` does not read stays one payload: a line
+    inside it is no event. That is a value with an integer of more digits than
+    Python converts, which the check reads as text, and a value nested deeper
+    than the reader goes, which :func:`spans_its_lines` tells by its brackets.
     """
     data = frame_data(frame)
     if "\n" not in data:
         return [data]
     try:
-        json.loads(data)
-    except NOT_JSON:
+        # The check needs no number, and Python refuses to convert an integer of very many digits.
+        json.loads(data, parse_int=str)
+    except ValueError:
         return data.split("\n")
+    except RecursionError:
+        return [data] if spans_its_lines(data) else data.split("\n")
     return [data]
 
 

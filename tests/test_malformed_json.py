@@ -167,6 +167,62 @@ def test_json_nested_too_deep_is_text_that_is_not_json() -> None:
     assert (error.status, error.code) == (500, None)
 
 
+#: An event that ends a Responses stream, as a line of the data of another event.
+INNER = b'{"type": "response.completed"}'
+
+
+def as_data(*lines: bytes) -> bytes:
+    """One SSE event whose data has ``lines``."""
+    return b"".join(b"data: " + line + b"\n" for line in lines) + b"\n"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # Python converts an integer of 4300 digits and refuses one of 4301.
+        (b"[" + b"9" * 4300 + b",", INNER, b"]"),
+        (b"[" + b"9" * 4301 + b",", INNER, b"]"),
+        (b"[" + b"9" * 50_000 + b",", INNER, b"]"),
+        (b'{"n": -' + b"9" * 5000 + b",", b'"event":', INNER, b"}"),
+        (b"[" * 100_000, INNER, b"]" * 100_000),
+        (b'{"a":' * 100_000 + b"[", INNER, b"]" + b"}" * 100_000),
+        (b"[" * 100_000 + b'"]\\"[",', INNER, b"]" * 100_000),
+    ],
+    ids=["4300 digits", "4301 digits", "50000 digits", "object", "deep array", "deep object", "bracket in a string"],
+)
+def test_a_line_inside_one_json_value_that_python_does_not_read_is_no_event(lines: tuple[bytes, ...]) -> None:
+    frame = as_data(*lines)
+    assert frame_payloads(frame) == [b"\n".join(lines).decode()]
+    assert list(stream_events([frame, GOOD])) == [json.loads(GOOD[6:])]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        (b'{"n": ' + b"9" * 5000 + b"}", INNER),
+        (b"[" + b"9" * 5000 + b"]", INNER),
+        (b"[" * 100_000 + b"]" * 100_000, INNER),
+        (b"[" * 100_000, INNER),
+        (b"[" * 100_000, INNER, b"}" * 100_000),
+        (b"[" * 100_000 + b'"', INNER, b'"' + b"]" * 100_000),
+    ],
+    ids=[
+        "long integer",
+        "long integer in an array",
+        "deep value",
+        "deep and open",
+        "closed by other brackets",
+        "string",
+    ],
+)
+def test_values_on_their_own_lines_are_read_line_by_line_beside_one_that_python_does_not_read(
+    lines: tuple[bytes, ...],
+) -> None:
+    frame = as_data(*lines)
+    assert frame_payloads(frame) == [line.decode() for line in lines]
+    assert list(stream_events([frame])) == [json.loads(INNER)]
+
+
 class Upstream(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
