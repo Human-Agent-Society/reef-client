@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
 from reef_client.sse import SSEAccumulator, synthesize_sse_events
-from reef_client.upstream import REPLAYABLE, UpstreamPool, announced_idle_s
+from reef_client.upstream import UpstreamPool, ask, at_its_end, settle
 
 if TYPE_CHECKING:
     import ssl
@@ -463,13 +463,9 @@ class Relay:
         """Leave the upstream connection in the pool once ``response`` is read to its end, unless the upstream
         closes it. The relay does so before the client has the end of its answer, so the client's next call finds
         the connection there."""
-        if (
-            self.pool is not None
-            and self.upstream_connection is not None
-            and response.isclosed()
-            and not response.will_close
-        ):
-            self.pool.give(self.upstream_connection, announced_idle_s(response.getheader("Keep-Alive")))
+        # Without a pool, and with an answer that is not at its end, the connection stays the relay's to close.
+        if self.pool is not None and self.upstream_connection is not None and at_its_end(response):
+            settle(self.pool, self.upstream_connection, response)
             self.upstream_connection = None
 
     def connect(self, scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
@@ -502,34 +498,19 @@ class Relay:
         """Send the request and read the head of its answer: the connection, which the caller closes or gives to
         the pool, and the response. A connection that fails here is closed."""
         default = 443 if scheme == "https" else 80
-        kept = self.pool.take(scheme, host, port or default) if self.pool is not None else None
-        if kept is not None:
-            sent = False
-            try:
-                kept.sock.settimeout(self.timeout_s)
-                kept.request(method, target, body=body, headers=dict(headers))
-                sent = True
-                return kept, self.head_of(kept)
-            except ConnectionError:
-                # The upstream closed the connection while it waited. A request that did not go out whole has not
-                # arrived, so it goes out again; one that went out may have, and a relay does not repeat a call
-                # that may have been answered (RFC 9110, 9.2.2) unless its method says that it may.
-                kept.close()
-                if sent and method.upper() not in REPLAYABLE:
-                    raise ConnectionError(
-                        "the upstream closed the connection that the relay had kept open, and may have taken the "
-                        f"{method} before it did, so the relay did not send it again"
-                    ) from None
-            except BaseException:
-                kept.close()
-                raise
-        conn = self.connect(scheme, host, port)
-        try:
+
+        def send(conn: http.client.HTTPConnection) -> None:
             conn.request(method, target, body=body, headers=dict(headers))
-            return conn, self.head_of(conn)
-        except BaseException:
-            conn.close()
-            raise
+
+        return ask(
+            self.pool,
+            (scheme, host, port or default),
+            method,
+            self.timeout_s,
+            connect=lambda: self.connect(scheme, host, port),
+            send=send,
+            receive=self.head_of,
+        )
 
     @staticmethod
     def head_of(conn: http.client.HTTPConnection) -> http.client.HTTPResponse:

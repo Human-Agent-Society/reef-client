@@ -253,10 +253,22 @@ def test_the_https_handler_is_made_at_the_first_https_call_and_not_for_http(reef
             return request
 
         def https_open(self, request: urllib.request.Request) -> object:
+            # A call through a proxy comes here, as the machine of the test may have one for https.
             self.opened.append(request.full_url)
             raise OSError("no network in this test")
 
+    really_open = _redirects.kept_open
+
+    def kept_open(request: urllib.request.Request, scheme: str, **arguments: object) -> object:
+        if scheme == "http":
+            return really_open(request, scheme, **arguments)
+        # An https call that goes straight to its host comes here, once the handler was made.
+        assert len(made) == 1
+        made[0].opened.append(request.full_url)
+        raise OSError("no network in this test")
+
     monkeypatch.setattr(urllib.request, "HTTPSHandler", FakeHTTPS)
+    monkeypatch.setattr(_redirects, "kept_open", kept_open)
     _redirects.opener.cache_clear()
     try:
         reef.create_scenario("made-over-http")
@@ -286,7 +298,10 @@ def test_the_opener_handles_what_the_standard_one_does_for_http_and_https():
             if kind not in ("data", "file", "ftp")
         }
         named = (
-            str(kinds).replace("SameOriginRedirects", "HTTPRedirectHandler").replace("HTTPSAtFirstUse", "HTTPSHandler")
+            str(kinds)
+            .replace("SameOriginRedirects", "HTTPRedirectHandler")
+            .replace("HTTPSAtFirstUse", "HTTPSHandler")
+            .replace("KeptHTTP", "HTTPHandler")
         )
         assert named == str(expected), table
 

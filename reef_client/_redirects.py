@@ -1,4 +1,10 @@
-"""The opener of ``reef_client._http.send``: ``urllib`` with the redirect rule of this package.
+"""The opener of ``reef_client._http.send``: ``urllib`` with the redirect rule of this package, and with
+connections that stay open between two calls.
+
+``urllib`` opens a connection for each request and closes it: a TCP handshake, and a TLS one for an https Reef,
+before every call of a client. ``kept_open`` sends a request as ``urllib`` does, on a connection of ``POOL`` when
+one waits (``reef_client.upstream``), and the caller gives the connection back with ``settle`` once it has read the
+answer. A request that goes through a proxy is sent as ``urllib`` sends it, on a connection of its own.
 
 A module of its own so that ``_http`` imports ``urllib.request`` only when a call is sent.
 """
@@ -6,10 +12,88 @@ A module of its own so that ``_http`` imports ``urllib.request`` only when a cal
 from __future__ import annotations
 
 import functools
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+from reef_client.upstream import UpstreamPool, ask, at_its_end
+from reef_client.upstream import settle as settle_connection
+
+#: The connections to Reef that wait for the next call of this process, whichever client makes it.
+POOL = UpstreamPool()
+
+
+def kept_open(request: urllib.request.Request, scheme: str, **connection_arguments: Any) -> http.client.HTTPResponse:
+    """What ``AbstractHTTPHandler.do_open`` does for a request without a proxy, on a kept connection when one
+    waits and without ``Connection: close``. The response has its connection as ``kept_connection``, for
+    ``settle``."""
+    if not request.host:
+        raise urllib.error.URLError("no host given")
+    made = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    # Not connected yet, and never when a connection waits: it reads the host and the port as ``urllib`` does.
+    fresh = made(request.host, timeout=request.timeout, **connection_arguments)
+    headers = dict(request.unredirected_hdrs)
+    headers.update(request.headers)
+    headers = {name.title(): value for name, value in headers.items()}
+
+    def connect() -> http.client.HTTPConnection:
+        fresh.connect()
+        return fresh
+
+    def send(connection: http.client.HTTPConnection) -> None:
+        connection.request(
+            request.get_method(),
+            request.selector,
+            request.data,
+            headers,
+            encode_chunked=request.has_header("Transfer-encoding"),
+        )
+
+    try:
+        connection, response = ask(
+            POOL,
+            (scheme, fresh.host, fresh.port),
+            request.get_method(),
+            request.timeout,
+            connect=connect,
+            send=send,
+            receive=http.client.HTTPConnection.getresponse,
+        )
+    except http.client.HTTPException:
+        raise
+    except OSError as error:  # as ``do_open`` raises a connection that fails
+        raise urllib.error.URLError(error) from error
+    answer: Any = response
+    answer.url = request.get_full_url()
+    answer.msg = response.reason  # where the callers of ``urllib`` read the reason
+    answer.kept_connection = connection
+    return response
+
+
+def settle(response: Any) -> None:
+    """Close ``response``, and leave its connection in ``POOL`` when the answer was read to its end and Reef keeps
+    the connection; close the connection otherwise, since the rest of the answer is still on it. Nothing more for
+    a response that came another way, through a proxy, and for one that was settled before."""
+    whole = at_its_end(response)  # asked before the close, after which every response says so
+    response.close()
+    connection = getattr(response, "kept_connection", None)
+    if connection is not None:
+        response.kept_connection = None
+        if whole:
+            settle_connection(POOL, connection, response)
+        else:
+            connection.close()
+
+
+class KeptHTTP(urllib.request.HTTPHandler):
+    """The ``HTTPHandler`` of ``urllib``, with ``kept_open`` for a request that goes straight to its host."""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        if req.has_proxy():
+            return super().http_open(req)
+        return kept_open(req, "http")
 
 
 class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
@@ -31,6 +115,9 @@ class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
             same_origin = False
         if req.get_method() not in ("GET", "HEAD") or not same_origin:
             raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+        # The redirect is followed on the connection that brought it, once its body is read.
+        fp.read()
+        settle(fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -58,7 +145,13 @@ class HTTPSAtFirstUse(urllib.request.BaseHandler):
         return self.made().https_request(request)
 
     def https_open(self, request: urllib.request.Request) -> Any:
-        return self.made().https_open(request)
+        handler = self.made()
+        if request.has_proxy() or getattr(request, "_tunnel_host", None):
+            return handler.https_open(request)
+        # The context of the handler, which it makes once; before Python 3.12 it has none, and each connection
+        # makes its own, as ``urllib`` has it there.
+        context = getattr(handler, "_context", None)
+        return kept_open(request, "https", **({} if context is None else {"context": context}))
 
 
 @functools.lru_cache(maxsize=1)
@@ -67,14 +160,14 @@ def opener() -> urllib.request.OpenerDirector:
     ``urllib.request.urlopen`` does.
 
     Its handlers are those of ``urllib.request.build_opener`` for http and https, with ``SameOriginRedirects`` for
-    the redirects and ``HTTPSAtFirstUse`` for https. Those of files, FTP and ``data:`` are left out: ``send``
+    the redirects, and ``KeptHTTP`` and ``HTTPSAtFirstUse`` for connections that are kept. Those of files, FTP and ``data:`` are left out: ``send``
     refuses such an address.
     """
     director = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler(),
         urllib.request.UnknownHandler(),
-        urllib.request.HTTPHandler(),
+        KeptHTTP(),
         urllib.request.HTTPDefaultErrorHandler(),
         SameOriginRedirects(),
         urllib.request.HTTPErrorProcessor(),

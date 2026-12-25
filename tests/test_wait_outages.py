@@ -157,7 +157,8 @@ def test_no_patience_raises_the_first_failure(reef: tuple[Script, ReefClient]) -
     script.answers = [STARTING, (503, "restarting"), READY]
     with pytest.raises(ReefClientError):
         client.wait_for_inference("s", timeout_s=10, poll_interval_s=0.005, outage_s=0)
-    script.answers = [page(), DROP, page(commit(1))]
+    # One dropped read is sent again by the connection layer, on a new connection; two in a row are a failure.
+    script.answers = [page(), DROP, DROP, page(commit(1))]
     with pytest.raises((OSError, http.client.HTTPException)):
         client.wait_for_commit("s", after_commit_number=0, timeout_s=10, poll_interval_s=0.005, outage_s=0)
 
