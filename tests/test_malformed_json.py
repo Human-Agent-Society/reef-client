@@ -188,7 +188,8 @@ def as_data(*lines: bytes) -> bytes:
         (b"[" + b"9" * 50_000 + b",", INNER, b"]"),
         (b'{"n": -' + b"9" * 5000 + b",", b'"event":', INNER, b"}"),
         (b"[" * LEVELS, INNER, b"]" * LEVELS),
-        (b'{"a":' * LEVELS + b"[", INNER, b"]" + b"}" * LEVELS),
+        # In an array: an object that some stack lets Python read would be an event itself.
+        (b"[" + b'{"a":' * LEVELS + b"[", INNER, b"]" + b"}" * LEVELS + b"]"),
         (b"[" * LEVELS + b'"]\\"[",', INNER, b"]" * LEVELS),
         (b"", b"[" * LEVELS, INNER, b"]" * LEVELS + b" ", b""),
     ],
@@ -198,7 +199,7 @@ def as_data(*lines: bytes) -> bytes:
         "50000 digits",
         "object",
         "deep array",
-        "deep object",
+        "deep objects",
         "bracket in a string",
         "empty lines around a deep array",
     ],
