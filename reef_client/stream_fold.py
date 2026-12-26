@@ -357,6 +357,13 @@ class StreamFold:
                 if index.__class__ is not int:
                     index = index_of(call)
                 call_slot = slot["tool_calls"].get(index)
+                if call_slot is not None and call_slot["id"]:
+                    call_id = call.get("id")
+                    if isinstance(call_id, str) and call_id and call_id != call_slot["id"]:
+                        # A provider may reuse one index for parallel calls. The original slot still
+                        # takes deltas without an id. A pair cannot collide with a later explicit index.
+                        index = (index, call_id)
+                        call_slot = slot["tool_calls"].get(index)
                 if call_slot is None:
                     call_slot = slot["tool_calls"][index] = {"id": None, "type": None, "name": [], "arguments": []}
                 if call.get("id"):
@@ -520,14 +527,15 @@ class StreamFold:
             message.update({field: value for field, value in summed_fields(slot["fields"]).items() if value != ""})
             if slot["reasoning_details"].details:
                 message["reasoning_details"] = slot["reasoning_details"].value
-            if slot["tool_calls"]:
+            calls = slot["tool_calls"]
+            if calls:
                 message["tool_calls"] = [
                     {
                         "id": call_slot["id"],
                         "type": call_slot["type"] or "function",
                         "function": {"name": "".join(call_slot["name"]), "arguments": "".join(call_slot["arguments"])},
                     }
-                    for call_slot in (slot["tool_calls"][at] for at in in_order(slot["tool_calls"]))
+                    for call_slot in (calls[at] for at in sorted(calls, key=_tool_call_order))
                 ]
             choices.append(
                 {
@@ -574,10 +582,19 @@ def index_of(item: Mapping[str, Any], name: str = "index", default: int = 0) -> 
     return value if isinstance(value, (int, float, str)) else default
 
 
+def _index_order(index: Any) -> tuple[bool, Any]:
+    return isinstance(index, str), index
+
+
+def _tool_call_order(key: Any) -> tuple[bool, Any]:
+    """Sort by the provider's index only, keeping calls that share it in order of arrival."""
+    return _index_order(key[0] if isinstance(key, tuple) else key)
+
+
 def in_order(indexes: Iterable[Any]) -> list[Any]:
     """``indexes`` as ``index_of`` gives them, sorted: the numbers by their value, then the texts. A stream that
     numbers its items with both still folds."""
-    return sorted(indexes, key=lambda index: (isinstance(index, str), index))
+    return sorted(indexes, key=_index_order)
 
 
 def fold_stream(events: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
