@@ -37,6 +37,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     connections = 0
+    connection_lock = threading.Lock()
     requests: list[tuple[str, str]] = []
     drop_next = False
 
@@ -45,7 +46,8 @@ class Upstream(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        type(self).connections += 1
+        with self.connection_lock:
+            type(self).connections += 1
 
     def answer(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
