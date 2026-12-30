@@ -95,6 +95,58 @@ class FieldSum(StreamedField):
         return self.parts[0]
 
 
+#: The text fields of an object that a delta sends in parts, which add up: the JSON text of a call's ``arguments``, a
+#: spoken ``transcript`` and the base64 ``data`` of audio. Each other field of such an object keeps its last value.
+_OBJECT_TEXT_FIELDS = frozenset({"arguments", "transcript", "data"})
+
+
+class ObjectSum(StreamedField):
+    """A delta field whose value may be an object that the stream sends in parts, such as ``audio``.
+
+    Values: while each value is an object, its fields add up. A text field named in ``_OBJECT_TEXT_FIELDS`` adds up
+    with the text before it. Each other field keeps its last value, and a null replaces no value. Any other value
+    replaces the object, and otherwise it adds up by the rule of :class:`FieldSum`.
+    Purpose: :class:`StreamFold` keeps each delta field outside ``FOLDED_DELTA_FIELDS`` in one, so that the parts of an
+    object are not lost to the last fragment.
+    """
+
+    text_fields = _OBJECT_TEXT_FIELDS
+
+    def __init__(self) -> None:
+        #: The fields of the object so far, or None while the last value was not an object.
+        self.fields: dict[str, Any] | None = None
+        #: The sum of the values that were not objects since the last object.
+        self.other = FieldSum()
+
+    def add(self, value: Any) -> None:
+        if isinstance(value, Mapping):
+            if self.fields is None:
+                self.fields = {}
+            for name, part in value.items():
+                if part is None and self.fields.get(name) is not None:
+                    continue
+                if name in self.text_fields and isinstance(part, str):
+                    add_to_field(self.fields, name, part)
+                else:
+                    self.fields[name] = part
+        else:
+            if self.fields is not None:
+                self.fields, self.other = None, FieldSum()
+            self.other.add(value)
+
+    @property
+    def value(self) -> Any:
+        if self.fields is None:
+            return self.other.value
+        return summed_fields(self.fields)
+
+
+class FunctionCallSum(ObjectSum):
+    """A legacy function call streams its name in pieces too, like a tool call."""
+
+    text_fields = frozenset({"name", "arguments"})
+
+
 #: The lists of a choice's ``logprobs`` that a stream sends in pieces: the tokens of the content, and those of a refusal.
 LOGPROB_LISTS = ("content", "refusal")
 
@@ -142,12 +194,12 @@ def added_up(kept: Any, value: Any) -> Any:
     return total.value
 
 
-def add_to_field(fields: dict[str, Any], name: str, value: Any) -> None:
+def add_to_field(fields: dict[str, Any], name: str, value: Any, kind: type[StreamedField] = FieldSum) -> None:
     """Add ``value`` to the field ``name`` of ``fields``. The field is a :class:`StreamedField` from then on: the one
-    that it was, or a :class:`FieldSum` that starts with the value that it had."""
+    that it was, or a ``kind`` (:class:`FieldSum` by default) that starts with the value that it had."""
     total = fields.get(name)
     if not isinstance(total, StreamedField):
-        kept, total = total, FieldSum()
+        kept, total = total, kind()
         total.add(kept)
         fields[name] = total
     total.add(value)
@@ -230,10 +282,12 @@ class StreamFold:
       choice index and tool-call index. Extra fields of a tool call and its
       function keep their last values. ``reasoning_details`` fragments join by
       their index or id (:class:`ReasoningDetails`). Every other delta
-      field keeps its own name: text adds up, another value replaces the one
-      before it. Each other field of a choice adds up the same way, lists too
-      (``token_ids``), and the lists of ``logprobs`` add up. Each other field of a
-      chunk keeps its last value.
+      field keeps its own name. Text and lists add up. Objects keep the
+      last non-null value of each field, except that audio data and
+      transcripts, arguments and legacy function names add up as text.
+      For other choice fields, text and lists (such as ``token_ids``) add up,
+      as do the lists of ``logprobs``. Other values and extra chunk fields
+      keep their last value.
     - **OpenAI Responses events.** The response of the terminal event
       (``response.completed``, ``response.incomplete`` or ``response.failed``).
       A stream without one gives the last response object that it sent, with
@@ -343,7 +397,8 @@ class StreamFold:
                 if field in _FOLDED_DELTA_FIELDS or value is None:
                     continue
                 if value != "" or field in slot["fields"]:
-                    add_to_field(slot["fields"], field, value)
+                    kind = FunctionCallSum if field == "function_call" else ObjectSum
+                    add_to_field(slot["fields"], field, value, kind)
             for field, value in choice.items():
                 if field in _CHOICE_FIELDS or value is None:
                     continue
