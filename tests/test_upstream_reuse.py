@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from reef_client import upstream
 from reef_client.relay import Relay
 from reef_client.serve import CaptureStore, ServeConfig, ServeServer, build_handler, main
 from reef_client.upstream import UpstreamPool, announced_idle_s, has_input
@@ -36,6 +37,7 @@ class Upstream(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     connections = 0
+    connection_lock = threading.Lock()
     requests: list[tuple[str, str]] = []
     drop_next = False
 
@@ -44,7 +46,8 @@ class Upstream(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        type(self).connections += 1
+        with self.connection_lock:
+            type(self).connections += 1
 
     def answer(self) -> None:
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -114,12 +117,20 @@ class Sidecar:
 
 
 @pytest.fixture
-def sidecar() -> Iterator[Sidecar]:
+def plain_sidecar() -> Iterator[Sidecar]:
     made = Sidecar()
     try:
         yield made
     finally:
         made.close()
+
+
+@pytest.fixture
+def sidecar(plain_sidecar: Sidecar, monkeypatch: pytest.MonkeyPatch) -> Sidecar:
+    # Exercise the pool with real HTTP sockets even where the system normally keeps only HTTPS.
+    if not hasattr(socket, "TCP_QUICKACK"):
+        monkeypatch.setattr(upstream, "keeps", lambda scheme: scheme in ("http", "https"))
+    return plain_sidecar
 
 
 def wait_for(condition: Any, seconds: float = 5.0) -> None:
@@ -158,6 +169,16 @@ def test_calls_at_the_same_time_have_a_connection_each_and_leave_them_all(sideca
     for _ in range(4):
         assert sidecar.call()[0] == 200
     assert Upstream.connections == opened
+
+
+def test_without_quick_ack_the_relay_opens_a_plain_connection_per_call(
+    plain_sidecar: Sidecar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(upstream, "QUICK_ACK", None)
+    for _ in range(3):
+        assert plain_sidecar.call()[0] == 200
+    assert Upstream.connections == 3
+    assert plain_sidecar.pool is not None and len(plain_sidecar.pool) == 0
 
 
 def test_without_a_pool_each_call_opens_its_own_connection() -> None:
