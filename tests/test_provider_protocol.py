@@ -9,6 +9,8 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from reef_client.provider_protocol import StreamFold, fold_stream, stream_events
 from reef_client.serve import CaptureStore, ServeConfig, build_handler
 from reef_client.sse import SSEAccumulator
@@ -38,6 +40,43 @@ def test_a_chat_stream_folds_its_tool_calls() -> None:
         {"id": "t1", "type": "function", "function": {"name": "add", "arguments": '{"a": 2}'}}
     ]
     assert response["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize("index", [{}, {"index": None}, {"index": 0}], ids=["missing", "null", "zero"])
+@pytest.mark.parametrize("together", [False, True])
+def test_parallel_calls_with_one_index_keep_their_own_names_and_arguments(
+    index: dict[str, object], together: bool
+) -> None:
+    first = {"id": "b", "type": "function", "function": {"name": "weather", "arguments": '{"city":"Paris"}'}}
+    second = {"id": "a", "type": "function", "function": {"name": "time", "arguments": '{"tz":"UTC"}'}}
+    calls = [{**first, **index}, {**second, **index}]
+    groups = [calls] if together else [[call] for call in calls]
+
+    response = fold_stream(chunk({"tool_calls": group}) for group in groups)
+
+    assert response is not None
+    assert response["choices"][0]["message"]["tool_calls"] == [first, second]
+
+
+def test_deltas_with_a_repeated_id_rejoin_the_call_and_those_without_one_follow_the_index() -> None:
+    response = fold_stream(
+        [
+            chunk({"tool_calls": [{"index": "x", "id": "end", "function": {"name": "last", "arguments": "{}"}}]}),
+            chunk({"tool_calls": [{"id": "b", "function": {"name": "one", "arguments": "{"}}]}),
+            chunk({"tool_calls": [{"id": "a", "function": {"name": "two", "arguments": '{"n":'}}]}),
+            chunk({"tool_calls": [{"index": 1, "id": "next", "function": {"name": "three", "arguments": "{}"}}]}),
+            chunk({"tool_calls": [{"id": "a", "function": {"arguments": "2}"}}]}),
+            chunk({"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]}),
+        ]
+    )
+
+    assert response is not None
+    assert response["choices"][0]["message"]["tool_calls"] == [
+        {"id": "b", "type": "function", "function": {"name": "one", "arguments": "{}"}},
+        {"id": "a", "type": "function", "function": {"name": "two", "arguments": '{"n":2}'}},
+        {"id": "next", "type": "function", "function": {"name": "three", "arguments": "{}"}},
+        {"id": "end", "type": "function", "function": {"name": "last", "arguments": "{}"}},
+    ]
 
 
 def test_reasoning_details_fragments_join_by_index() -> None:
