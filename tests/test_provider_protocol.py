@@ -21,15 +21,15 @@ def chunk(delta: dict[str, object], **choice: object) -> dict[str, object]:
 def test_an_object_delta_field_adds_up_its_parts() -> None:
     audio = [
         chunk({"role": "assistant", "content": None, "audio": {"id": "audio_1", "transcript": "Hel"}}),
-        chunk({"audio": {"transcript": "lo"}}),
+        chunk({"audio": {"id": "audio_1", "transcript": "lo"}}),
         chunk({"audio": {"data": "AAAA"}}),
         chunk({"audio": {"data": "BBBB"}}),
         chunk({"audio": {"expires_at": 1700000000}}),
         chunk({}, finish_reason="stop"),
     ]
     function_call = [
-        chunk({"role": "assistant", "content": None, "function_call": {"name": "get_weather", "arguments": ""}}),
-        chunk({"function_call": {"arguments": '{"city":'}}),
+        chunk({"role": "assistant", "content": None, "function_call": {"name": "get_", "arguments": ""}}),
+        chunk({"function_call": {"name": "weather", "arguments": '{"city":'}}),
         chunk({"function_call": {"arguments": '"Paris"}'}}),
         chunk({}, finish_reason="function_call"),
     ]
