@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from reef_client.provider_protocol import stream_events
+from reef_client.provider_protocol import fold_stream, stream_events
 from reef_client.serve import CapturedTurn, CaptureStore, ServeConfig, build_handler, end_to_end_headers
 
 COMPLETION = {"id": "c1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}]}
@@ -44,8 +44,18 @@ class _Upstream(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        payload = json.dumps(COMPLETION).encode()
-        self.send_response(200)
+        if self.path in ("/v1/messages?beta=true", "/v1/messages?wrapped=true"):
+            payload = b'{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}'
+            self.send_response(429 if self.path.endswith("beta=true") else 200)
+        elif self.path == "/v1/messages":
+            payload = json.dumps(MESSAGE).encode()
+            self.send_response(200)
+        elif self.path == "/v1/responses":
+            payload = b"unsupported field"
+            self.send_response(400)
+        else:
+            payload = json.dumps(COMPLETION).encode()
+            self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -528,3 +538,53 @@ def test_a_header_that_the_request_names_in_another_case_is_not_added_again() ->
     first, second = (seen[2] for seen in _Upstream.seen[-2:])
     assert (first["x-session-id"], first["x-team"], first["x-added"]) == ("mine", "ours", "yes")
     assert (second["x-session-id"], second["x-team"], second["x-added"]) == ("declared", "default", "yes")
+
+
+@pytest.mark.parametrize("query", ["beta=true", "wrapped=true"])
+def test_streamed_messages_refusal(proxy, query) -> None:
+    port, _ = proxy
+    request = b'{"stream": true}'
+    status, body = call(port, "POST", f"/v1/messages?{query}", request)
+    assert status == 200 and body.startswith(b"event: error\n")
+    assert list(stream_events([body])) == [
+        {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+    ]
+
+
+def test_streamed_responses_refusal(proxy) -> None:
+    port, _ = proxy
+    status, body = call(port, "POST", "/v1/responses", b'{"stream": true}')
+    assert status == 200 and body.startswith(b"event: response.failed\n")
+    (event,) = stream_events([body])
+    assert event["type"] == "response.failed"
+    assert event["response"]["status"] == "failed"
+    assert event["response"]["error"]["message"] == "unsupported field"
+    assert event["error"]["message"] == "unsupported field"
+
+
+MESSAGE = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "m",
+    "content": [
+        {"type": "text", "text": "Hello"},
+        {"type": "tool_use", "id": "t", "name": "lookup", "input": {"city": "Paris"}},
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 5},
+}
+
+
+def test_buffered_message_streams_text_and_tool_input(proxy) -> None:
+    port, _ = proxy
+    status, body = call(port, "POST", "/v1/messages", b'{"stream":true}')
+    assert status == 200 and body.startswith(b"event: message_start\n")
+    assert b"event: message_stop\n" in body
+    events = list(stream_events([body]))
+    assert [e["delta"] for e in events if e["type"] == "content_block_delta"] == [
+        {"type": "text_delta", "text": "Hello"},
+        {"type": "input_json_delta", "partial_json": json.dumps({"city": "Paris"})},
+    ]
+    assert fold_stream(events) == MESSAGE
