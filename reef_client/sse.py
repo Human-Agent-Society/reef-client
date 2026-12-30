@@ -1,4 +1,4 @@
-"""OpenAI-style SSE helpers, shared by the serve mode and graders.
+"""Provider SSE helpers, shared by the serve mode and graders.
 
 Two directions, both stdlib-only:
 
@@ -19,7 +19,7 @@ as a reasoning model's ``reasoning``, never reached the agent, which then sent t
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from reef_client.sse_frames import SSEFrameDecoder, frame_values
@@ -38,6 +38,36 @@ from reef_client.stream_fold import (
 REASONING_FIELDS = ("reasoning", "reasoning_content")
 #: The message fields that ``synthesize_sse_events`` emits by their own rules; it emits every other field as it is.
 MESSAGE_FIELDS = ("role", "content", "tool_calls")
+
+
+def message_events(message: Mapping[str, Any], receipt: str | None) -> Iterator[str]:
+    """Emit a buffered Messages reply, with one delta per text or tool input block."""
+
+    def emit(kind: str, **fields: Any) -> str:
+        data = json.dumps({"type": kind, **fields})
+        return f"event: {kind}\ndata: {data}\n\n"
+
+    start = dict(message)
+    blocks = objects(start.pop("content", None))
+    stop = {key: start.get(key) for key in ("stop_reason", "stop_sequence")}
+    start.update(content=[], stop_reason=None, stop_sequence=None)
+    yield emit("message_start", message=start)
+    for index, content in enumerate(blocks):
+        block = dict(content)
+        delta = None
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            delta = {"type": "text_delta", "text": block["text"]}
+            block["text"] = ""
+        elif block.get("type") in ("tool_use", "server_tool_use") and isinstance(block.get("input"), dict):
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+            block["input"] = {}
+        yield emit("content_block_start", index=index, content_block=block)
+        if delta is not None:
+            yield emit("content_block_delta", index=index, delta=delta)
+        yield emit("content_block_stop", index=index)
+    yield emit("message_delta", delta=stop, usage=message.get("usage", {}))
+    metadata = {"reef": {"agent_record_id": receipt}} if receipt is not None else {}
+    yield emit("message_stop", **metadata)
 
 
 def synthesize_sse_events(

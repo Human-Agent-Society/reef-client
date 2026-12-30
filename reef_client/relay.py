@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
-from reef_client.sse import SSEAccumulator, synthesize_sse_events
+from reef_client.sse import SSEAccumulator, message_events, synthesize_sse_events
 from reef_client.upstream import UpstreamPool, ask, at_its_end, settle
 
 if TYPE_CHECKING:
@@ -215,6 +215,7 @@ class Relay:
         self.upstream_connection: http.client.HTTPConnection | None = None
         self.client_gone = False
         self.sse_head_sent = False
+        self.stream_path = ""
         # The heartbeat writes from a thread of its own. ``writing`` makes each write to the client whole, and
         # guards the three values below: when the client last got bytes, whether its stream stands between two
         # events, and whether the body is over.
@@ -373,19 +374,37 @@ class Relay:
         self.sse_head_sent = True
         self.start_heartbeat()
 
-    def stream_error(self, message: str, status: int = 502) -> None:
-        """After the head is committed, an error is an event, not a status.
-
-        An OpenAI-style client parses the error payload and raises — a far
-        better failure than the cut socket it would otherwise see.
-        """
-        event = {"error": {"message": message, "type": "reef_client_serve", "code": status}}
-        self.write_chunk(f"data: {json.dumps(event)}\n\n".encode())
+    def stream_error(self, message: str, status: int = 502, *, upstream_error: Any = None) -> None:
+        """After the head is committed, report the failure in the route's stream dialect."""
+        error = {"message": message, "type": "reef_client_serve", "code": status}
+        event: dict[str, Any] = {"error": error}
+        prefix = ""
+        if self.stream_path.endswith(("/v1/messages", "/v1/responses")):
+            if isinstance(upstream_error, dict) and isinstance(upstream_error.get("message"), str):
+                message = upstream_error["message"][:2048] or message
+                error["message"] = message
+                for key in ("type", "code"):
+                    if isinstance(upstream_error.get(key), str):
+                        error[key] = upstream_error[key][:128]
+            if self.stream_path.endswith("/v1/messages"):
+                event = {"type": "error", "error": {"type": error["type"], "message": message}}
+            else:
+                # Codex reads the terminal response. Keep the top-level error for OpenAI SDKs that raise on it.
+                failure = {"code": str(error["code"]), "message": message}
+                response = {"object": "response", "status": "failed", "error": failure, "output": []}
+                event.update(type="response.failed", response=response)
+            prefix = f"event: {event['type']}\n"
+        self.write_chunk(f"{prefix}data: {json.dumps(event)}\n\n".encode())
         self.end_body()
 
     def write_synthesized(self, completion: dict[str, Any], include_usage: bool, receipt: str | None) -> None:
         """Write the buffered ``completion`` as the events of a stream, and end the body."""
-        for event in synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt):
+        events: Iterable[str]
+        if self.stream_path.endswith("/v1/messages"):
+            events = message_events(completion, receipt)
+        else:
+            events = synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt)
+        for event in events:
             self.write_chunk(event.encode())
         self.end_body()
 
@@ -427,6 +446,7 @@ class Relay:
     ) -> Exchange:
         """``forward``, whose text says what it does, without the bound on the writes."""
         parsed = urlsplit(url)
+        self.stream_path = parsed.path.rstrip("/")
         target = parsed.path or "/"
         if parsed.query:
             target += f"?{parsed.query}"
@@ -574,9 +594,12 @@ class Relay:
         if self.sse_head_sent:
             # The head is committed: an upstream failure becomes an error
             # event, a buffered completion is re-synthesized as SSE.
-            if response.status >= 400 or not isinstance(completion, dict):
+            error = completion.get("error") if isinstance(completion, dict) else None
+            if response.status >= 400 or not isinstance(completion, dict) or isinstance(error, dict):
                 detail = payload.decode("utf-8", "replace")[:2048] or "empty upstream response"
-                self.stream_error(detail, status=response.status)
+                self.stream_error(
+                    detail, status=response.status if response.status >= 400 else 502, upstream_error=error
+                )
             else:
                 self.write_synthesized(completion, include_usage, receipt)
             return exchange
