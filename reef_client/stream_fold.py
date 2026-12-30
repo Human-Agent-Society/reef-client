@@ -226,8 +226,9 @@ class StreamFold:
     ones: a field that a fold drops, such as a reasoning model's ``reasoning``,
     never reaches the agent, which then sends the model a history without it.
 
-    - **Chat Completions chunks.** Content and tool-call arguments add up by
-      choice index and tool-call index. ``reasoning_details`` fragments join by
+    - **Chat Completions chunks.** Content, tool names and arguments add up by
+      choice index and tool-call index. Extra fields of a tool call and its
+      function keep their last values. ``reasoning_details`` fragments join by
       their index or id (:class:`ReasoningDetails`). Every other delta
       field keeps its own name: text adds up, another value replaces the one
       before it. Each other field of a choice adds up the same way, lists too
@@ -358,14 +359,27 @@ class StreamFold:
                     index = index_of(call)
                 call_slot = slot["tool_calls"].get(index)
                 if call_slot is None:
-                    call_slot = slot["tool_calls"][index] = {"id": None, "type": None, "name": [], "arguments": []}
+                    call_slot = slot["tool_calls"][index] = {
+                        "id": None,
+                        "type": None,
+                        "name": [],
+                        "arguments": [],
+                        "fields": {},
+                        "function_fields": {},
+                    }
                 if call.get("id"):
                     call_slot["id"] = call["id"]
                 if call.get("type"):
                     call_slot["type"] = call["type"]
+                for field, value in call.items():
+                    if field not in ("index", "id", "type", "function"):
+                        call_slot["fields"][field] = value
                 function = call.get("function")
                 if function.__class__ is not dict:
                     function = object_of(function)
+                for field, value in function.items():
+                    if field not in ("name", "arguments"):
+                        call_slot["function_fields"][field] = value
                 # The name and the arguments are text that adds up: a value of another type is no part of it.
                 name = function.get("name")
                 if name and isinstance(name, str):
@@ -525,7 +539,12 @@ class StreamFold:
                     {
                         "id": call_slot["id"],
                         "type": call_slot["type"] or "function",
-                        "function": {"name": "".join(call_slot["name"]), "arguments": "".join(call_slot["arguments"])},
+                        "function": {
+                            "name": "".join(call_slot["name"]),
+                            "arguments": "".join(call_slot["arguments"]),
+                            **call_slot["function_fields"],
+                        },
+                        **call_slot["fields"],
                     }
                     for call_slot in (slot["tool_calls"][at] for at in in_order(slot["tool_calls"]))
                 ]

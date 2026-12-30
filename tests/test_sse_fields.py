@@ -72,7 +72,14 @@ def test_a_synthesized_stream_and_the_accumulator_keep_every_message_field() -> 
         "reasoning": "think",
         "reasoning_content": "think too",
         "provider_specific_fields": {"refusal": None},
-        "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        "tool_calls": [
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": "{}", "provider_id": 7},
+                "extra_content": {"google": {"thought_signature": "SIG"}},
+            }
+        ],
     }
     payload = {
         "id": "chatcmpl-1",
@@ -87,6 +94,32 @@ def test_a_synthesized_stream_and_the_accumulator_keep_every_message_field() -> 
 
     assert accumulator.completion is not None
     assert accumulator.completion["choices"][0]["message"] == message
+
+
+def test_interleaved_tool_calls_keep_the_last_value_of_each_extra_field() -> None:
+    first = {"index": 0, "id": "a", "function": {"name": "get_", "arguments": "{", "provider_id": 7}, "tag": "old"}
+    second = {"index": 1, "id": "b", "function": {"name": "time", "arguments": "{}"}, "tag": "other"}
+    completion = accumulated(
+        chunk({"tool_calls": [first, second]}),
+        chunk({"tool_calls": [{"index": 1, "extra_content": {"zone": "UTC"}}]}),
+        chunk({"tool_calls": [{"index": 0, "function": {"name": "weather", "arguments": "}"}, "tag": "new"}]}),
+    )
+
+    assert completion["choices"][0]["message"]["tool_calls"] == [
+        {
+            "id": "a",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{}", "provider_id": 7},
+            "tag": "new",
+        },
+        {
+            "id": "b",
+            "type": "function",
+            "function": {"name": "time", "arguments": "{}"},
+            "tag": "other",
+            "extra_content": {"zone": "UTC"},
+        },
+    ]
 
 
 def event_frames(*events: dict[str, object]) -> bytes:

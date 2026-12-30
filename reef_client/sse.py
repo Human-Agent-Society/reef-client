@@ -48,9 +48,8 @@ def synthesize_sse_events(
 ) -> list[str]:
     """Re-emit one buffered chat completion as OpenAI stream events.
 
-    Content and tool calls each arrive as a single delta rather than
-    token-by-token; client SDKs treat delta granularity as an implementation
-    detail, so one large delta is protocol-valid. Every other field of the
+    Content and tool calls each arrive as a single delta. Each call carries
+    its extra fields and those of its function. Every other field of the
     message that holds a value, such as ``reasoning`` or ``reasoning_content``,
     is a delta of its own before the content, under its own name. Every other
     field of a choice, such as ``logprobs`` or ``token_ids``, rides on the
@@ -88,10 +87,11 @@ def synthesize_sse_events(
         for call_index, call in enumerate(objects(message.get("tool_calls"))):
             function = object_of(call.get("function"))
             call_delta = {
+                **call,
                 "index": call_index,
                 "id": call.get("id"),
                 "type": call.get("type", "function"),
-                "function": {"name": function.get("name"), "arguments": function.get("arguments", "")},
+                "function": {**function, "name": function.get("name"), "arguments": function.get("arguments", "")},
             }
             emit_delta({"tool_calls": [call_delta]}, index)
         extra = {field: value for field, value in choice.items() if field not in ("index", "message", "finish_reason")}
