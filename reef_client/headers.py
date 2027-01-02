@@ -37,6 +37,14 @@ PARENT = "x-reef-parent"
 #: the name in lower case, and reads no value itself.
 TAG_PREFIX = "x-reef-tag-"
 
+
+def scenario_header(scenario: str) -> dict[str, str]:
+    """The ``SCENARIO`` header of ``scenario``, as its UTF-8 bytes: every Reef reads those, and no other encoding holds
+    every name. ``http.client`` writes each character of a header as one Latin-1 byte, so the value has one character
+    for each byte."""
+    return {SCENARIO: scenario.encode().decode("latin-1")}
+
+
 #: The characters of a header name (RFC 9110, 5.6.2).
 _TOKEN = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
@@ -90,4 +98,5 @@ __all__ = [
     "USER_AGENT",
     "call_headers",
     "header_value",
+    "scenario_header",
 ]

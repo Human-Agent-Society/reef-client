@@ -61,14 +61,20 @@ def choose_harness(rows: Sequence[Mapping[str, Any]]) -> str:
     return str(matches[0]["scenario"])
 
 
-def connect(scenario: str | None, reef_url: str | None, directory: Path | None, harness_url: str | None = None) -> str:
+def connect(
+    scenario: str | None,
+    reef_url: str | None,
+    directory: Path | None,
+    harness_url: str | None = None,
+    model: str | None = None,
+) -> str:
     """Set this machine up for ``scenario``'s harness: install its head as a layer, install the agent when the
     machine lacks it, and make the agent's own command run through Reef; what the person must still know.
 
     It asks only for the harness, when Reef serves more than one, and the token, when Reef refuses the call without
     one; the URL is asked for only when neither ``reef_url`` nor ``REEF_URL`` gives it. The list and the create of
     scenarios go to the Reef URL; the head and the sends go to ``harness_url``, else ``REEF_HARNESS_URL``, else the
-    Reef URL.
+    Reef URL. ``model`` is the model of a scenario that is new.
     """
     reef_url = reef_url or os.environ.get("REEF_URL") or ask("Reef URL:")
     harness_url = harness_url or os.environ.get("REEF_HARNESS_URL") or None
@@ -85,10 +91,10 @@ def connect(scenario: str | None, reef_url: str | None, directory: Path | None, 
     install = HarnessInstall.create(directory, reef_url, scenario, token, harness_url)
     directory.mkdir(parents=True, exist_ok=True)
     with locked(directory / SYNC_LOCK, fcntl.LOCK_EX):
-        return set_up(install)
+        return set_up(install, model)
 
 
-def set_up(install: HarnessInstall) -> str:
+def set_up(install: HarnessInstall, model: str | None) -> str:
     """``connect`` for the new ``install``, whose ``SYNC_LOCK`` the caller holds."""
     directory, scenario = install.directory, install.record["scenario"]
     if (directory / INSTALL_FILE).is_file():
@@ -102,7 +108,7 @@ def set_up(install: HarnessInstall) -> str:
                 "again"
             )
         install.replace(old)
-    manifest = install.connect()
+    manifest = install.connect(model)
     binary, pinned = manifest["run"]["binary"], manifest["run"].get("install")
     agent = find_agent(binary) or installed_agent(binary, pinned)
     if agent is None and pinned is None:
@@ -152,6 +158,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="the address of the harness routes, such as a split deployment's harness service; else "
         "REEF_HARNESS_URL, else the Reef URL",
     )
+    connect_command.add_argument(
+        "--model", help="the model of a new scenario, which a Reef in front of a model provider needs"
+    )
     for name, help in (
         ("run", "sync, run the agent, and send its changes when it exits; arguments after -- go to the agent"),
         ("sync", "send the changed files and install the head"),
@@ -169,7 +178,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("only run takes the agent's arguments after --")
     try:
         if arguments.command == "connect":
-            print(connect(arguments.scenario, arguments.reef, arguments.dir, arguments.harness_url))
+            print(connect(arguments.scenario, arguments.reef, arguments.dir, arguments.harness_url, arguments.model))
             return
         directory = arguments.dir or install_directory(arguments.scenario)
         timeout_s = RUN_SYNC_TIMEOUT_S if arguments.command == "run" else 60.0

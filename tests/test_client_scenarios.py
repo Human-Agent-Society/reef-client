@@ -13,8 +13,10 @@ from typing import Any
 
 import pytest
 
-from reef_client import ReefClient, ReportCheckError
+from reef_client import ReefClient, ReefClientError, ReportCheckError, fetch_skill
 from reef_client.client import check_schema_value
+from reef_client.harness import HarnessInstall, HarnessSyncError
+from reef_client.record_import import import_records_file
 
 #: A schema of the form that Reef gives for a report type with ``score: float`` and typed metadata fields.
 REPORT_SCHEMA: dict[str, Any] = {
@@ -119,9 +121,11 @@ def test_a_scenario_is_created_with_only_the_options_given_and_read_back(reef) -
     fake, client = reef
     assert client.create_scenario("s")["scenario"] == "s"
     client.create_scenario("s", owner="team", serves=False)
+    client.create_scenario("s", model="gpt-4o-mini")
     assert [body for method, _, _, body in fake.requests if method == "POST"] == [
         {"name": "s"},
         {"name": "s", "owner": "team", "serves": False},
+        {"name": "s", "model": "gpt-4o-mini"},
     ]
     assert fake.requests[0][2]["Authorization"] == "Bearer secret"
     assert client.scenarios() == [{"scenario": "s", "loaded": True}]
@@ -129,6 +133,28 @@ def test_a_scenario_is_created_with_only_the_options_given_and_read_back(reef) -
     # A scenario name is one path segment.
     client.contract("a/b")
     assert fake.requests[-1][1] == "/reef/scenarios/a%2Fb/contract"
+
+
+@pytest.mark.parametrize("name", ["s", "my scenario", "café", "Ã©", "修复-bug", "🐠"])
+def test_every_request_names_its_scenario_in_utf_8(reef, tmp_path, name: str) -> None:
+    fake, client = reef
+    source = tmp_path / "records.jsonl"
+    source.write_text('{"agent_record_id": "r", "request_type": "inference", "payload": {}}\n')
+    client.create_scenario(name)
+    client.report(name, {"score": 1.0})
+    # The stub serves none of these routes: what counts is the request that it got.
+    with pytest.raises(ReefClientError):
+        client.inference_stream(name, "/v1/chat/completions", {})
+    with pytest.raises(ReefClientError):
+        fetch_skill(client.service_url, name)
+    with pytest.raises(HarnessSyncError, match="404"):
+        HarnessInstall.create(tmp_path / "s", client.service_url, name, token=None).head()
+    with pytest.raises(ValueError, match="404"):
+        import_records_file(source, url=client.service_url, scenario=name, max_retries=0)
+    # ``http.server`` reads each byte of a header as one Latin-1 character.
+    headers = [{key.lower(): value for key, value in found.items()} for _, _, found, _ in fake.requests]
+    sent = [found["x-reef-scenario"].encode("latin-1").decode("utf-8") for found in headers]
+    assert sent == [name] * 6
 
 
 def test_commits_pass_the_page_arguments_given(reef) -> None:

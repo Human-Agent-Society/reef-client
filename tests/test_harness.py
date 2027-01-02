@@ -291,12 +291,13 @@ def test_a_missing_agent_installs_its_pinned_npm_package(tmp_path: Path, monkeyp
 
 class FakeService:
     """One address of a split Reef: it answers the paths in ``answers`` and 404 for the others, and keeps the
-    requests it got, by method and path. ``refusals`` holds the status and the body of the paths that it refuses."""
+    requests it got, by method and path, and the JSON ``bodies`` of those that had one. ``refusals`` holds the status and the body of the paths that it refuses."""
 
     def __init__(self, answers: dict[tuple[str, str], dict]) -> None:
         self.answers = answers
         self.refusals: dict[tuple[str, str], tuple[int, str]] = {}
         self.requests: list[tuple[str, str]] = []
+        self.bodies: list[dict] = []
         service = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -304,7 +305,8 @@ class FakeService:
                 pass
 
             def answer(self, method: str) -> None:
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if body := self.rfile.read(int(self.headers.get("Content-Length", 0))):
+                    service.bodies.append(json.loads(body))
                 path = self.path.split("?")[0]
                 service.requests.append((method, path))
                 answer = service.answers.get((method, path))
@@ -367,6 +369,21 @@ def test_the_harness_routes_go_to_the_harness_url_and_the_scenarios_to_reef(tmp_
     assert f"on {control.url} (harness: {harness.url})" in HarnessInstall.open(tmp_path / "s").status()
 
 
+def test_connect_names_the_model_of_a_new_scenario(tmp_path: Path, monkeypatch, split_reef) -> None:
+    control, _ = split_reef
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    refusal = refusal_body("invalid_request", "each scenario names its model")
+    control.refusals["POST", "/reef/scenarios"] = (400, refusal)
+    command = ["connect", "s", "--reef", control.url, "--dir", str(tmp_path / "s")]
+    with pytest.raises(SystemExit, match="each scenario names its model. .* connect with --model MODEL"):
+        main(command)
+    # With a model, the refusal is about something else, and nothing is added to it.
+    with pytest.raises(SystemExit) as refused:
+        main([*command, "--model", "gpt-4o-mini"])
+    assert str(refused.value).endswith("400: each scenario names its model (request 4f0c)")
+    assert control.bodies == [{"name": "s"}, {"name": "s", "model": "gpt-4o-mini"}]
+
+
 def test_an_install_without_a_harness_url_reads_the_head_from_reef_and_a_404_says_to_reconnect(
     tmp_path: Path, split_reef
 ) -> None:
@@ -388,7 +405,7 @@ def test_connect_takes_the_harness_url_from_the_option_else_the_variable(tmp_pat
     control, harness = split_reef
     records = []
 
-    def stop(self: HarnessInstall) -> None:
+    def stop(self: HarnessInstall, _model: str | None) -> None:
         records.append(dict(self.record))
         raise HarnessSyncError("stop")
 
@@ -563,7 +580,7 @@ def test_a_question_that_gets_no_answer_and_a_ctrl_c_end_the_command_without_a_t
     with pytest.raises(HarnessSyncError, match="Reef URL: got no answer"):
         cli.ask("Reef URL:")
 
-    def interrupted(self: HarnessInstall) -> None:
+    def interrupted(self: HarnessInstall, _model: str | None) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(HarnessInstall, "connect", interrupted)
