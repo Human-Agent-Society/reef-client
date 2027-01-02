@@ -74,6 +74,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from reef_client.relay import (
+    CLIENT_GONE,
     Exchange,
     HOP_BY_HOP,
     LAST_CHUNK,
@@ -581,6 +582,11 @@ class ServeServer(ThreadingHTTPServer):
     refuses the ones that arrive while the accept loop is busy."""
 
     request_queue_size = 128
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """A client that leaves, such as one that resets a connection it kept, is an ordinary event, not an error."""
+        if not isinstance(sys.exc_info()[1], CLIENT_GONE):
+            super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         super().server_close()

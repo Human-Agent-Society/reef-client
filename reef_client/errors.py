@@ -21,7 +21,8 @@ class ReefClientError(RuntimeError):
     ``code`` is the machine-readable name of the refusal, such as ``model_not_ready``, or None when the body names
     none. ``message`` is the text for a person: the message in the body, else the whole body. Act on ``code``, since
     the message can change. ``retryable`` says whether the same request can pass later unchanged, and ``request_id``
-    is the ID that Reef logs with the refusal.
+    is the ID that Reef logs with the refusal. ``retry_after_s`` is the wait that the answer asks for in its
+    ``Retry-After``, in seconds, or None when it asks for none.
 
     Reef answers ``{"error": {"code", "message", "retryable", "details"}, "request_id"}``. ``retryable`` and
     ``request_id`` are None for the other bodies: those of the model routes and of an older Reef, which are plain text,
@@ -29,11 +30,14 @@ class ReefClientError(RuntimeError):
     the ``code`` here, and ``{"error": "<message>"}``.
     """
 
-    def __init__(self, status: int, body: str, content_type: str | None = None) -> None:
+    def __init__(
+        self, status: int, body: str, content_type: str | None = None, retry_after_s: float | None = None
+    ) -> None:
         super().__init__(f"Reef service returned {status}: {body[:400]}")
         self.status = status
         self.body = body
         self.content_type = content_type.split(";")[0].strip() if content_type else None
+        self.retry_after_s = retry_after_s
         self.code: str | None = None
         self.message = body
         self.retryable: bool | None = None
@@ -78,7 +82,8 @@ def is_transient(error: BaseException) -> bool:
         return error.status in TRANSIENT_STATUSES
     if isinstance(error, OSError):  # ``urllib``'s own error, a refused or reset connection, a timeout
         return True
-    # An answer that was cut in its body. ``http.client`` is loaded once a request was sent, and not before.
+    # ``http.client``'s own error, from another reader than this package, whose errors are ``URLError``s. It is loaded
+    # once a request was sent, and not before.
     client = sys.modules.get("http.client")
     return client is not None and isinstance(error, client.HTTPException)
 

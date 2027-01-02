@@ -167,6 +167,11 @@ for step in range(3):
   again, and a call with a body (`report`, a model call) raises
   `urllib.error.URLError` and is never sent twice. A call through a proxy
   has a connection of its own, as before.
+- A call without a whole answer raises `urllib.error.URLError`, an `OSError`:
+  the connection failed, the answer was cut or did not come within
+  `timeout_s`, or what answered is no HTTP server. Once the request is sent,
+  the error is an instance of its own class too, such as `TimeoutError` or
+  `http.client.IncompleteRead`.
 - A wait sits out a Reef that restarts. Once one read was answered,
   `wait_for_commit`, `wait_for_inference` and the `wait` and
   `wait_evaluation` of a recipe script read on through a connection that
@@ -203,6 +208,8 @@ for step in range(3):
   says whether the same request can pass later, and `request_id` finds the
   refusal in the Reef logs. `code` is `None` when the answer names none, and
   `retryable` and `request_id` are `None` for a model route and an older Reef.
+  `retry_after_s` is the wait that the answer's `Retry-After` asks for, or
+  `None`.
 - The client follows a redirect only for a read (`GET`) to the same scheme,
   host and port. Any other redirect raises `ReefClientError` with the address
   that was named: the token never goes to another host, and a `POST` is never
@@ -242,8 +249,9 @@ convert arbitrary dataset schemas.
   and `--max-batch-bytes` (default 524288). Requests must stay below 10 MiB and
   contain at most 1000 records. Each source line must fit the byte limit. A Reef
   service older than Reef PR #846 accepts requests below 1 MiB only.
-- Reuses the HTTP connection and retries transient failures with backoff
-  (`--retries`, default 3). It sends unchanged record IDs on retry.
+- Reuses the HTTP connection, goes through the proxy that the environment
+  names, and retries transient failures with backoff (`--retries`, default 3),
+  after the wait that Reef asks for, 60 seconds at most. It sends unchanged record IDs on retry.
 - Saves acknowledged byte offsets to `FILE.reef-import.json`, or `--progress PATH`.
   Re-run the same command after interruption. A full bounded-memory checksum pass
   verifies the source on each invocation before seeking to saved progress.
