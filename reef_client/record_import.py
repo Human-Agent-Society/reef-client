@@ -17,7 +17,7 @@ from urllib.parse import SplitResult, urlsplit
 
 from reef_client._http import json_answer, send
 from reef_client.errors import ReefClientError, is_transient
-from reef_client.headers import SCENARIO, USER_AGENT
+from reef_client.headers import USER_AGENT, scenario_header
 
 #: Reef's record import routes refuse a larger request body (1 MiB before Reef PR #846).
 MAX_REQUEST_BYTES = 10 * 1024 * 1024
@@ -200,7 +200,7 @@ def import_records_file(
         offset, count = saved_progress(progress_path, identity, initial_stat.st_size)
         source.seek(offset)
         save_progress(progress_path, {**identity, "offset": offset, "count": count})
-        headers = {SCENARIO: scenario, "Content-Type": "application/json", "User-Agent": USER_AGENT}
+        headers = {**scenario_header(scenario), "Content-Type": "application/json", "User-Agent": USER_AGENT}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         for body, end_offset, batch_count in record_batches(source, batch_size=batch_size, max_bytes=max_batch_bytes):

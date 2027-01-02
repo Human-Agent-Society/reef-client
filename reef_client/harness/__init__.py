@@ -1,6 +1,6 @@
 """Run an agent on the harness Reef evolves, over the person's own configuration, and keep the two in sync.
 
-    reef-client harness connect [SCENARIO] [--reef URL] [--harness-url URL]
+    reef-client harness connect [SCENARIO] [--reef URL] [--harness-url URL] [--model MODEL]
     reef-client harness run [SCENARIO] [-- AGENT ARGS]
     reef-client harness sync [SCENARIO] [--discard]
     reef-client harness status [SCENARIO]
@@ -11,7 +11,8 @@ when Reef serves more than one, and the token, when Reef refuses the call
 without one (else ``REEF_TOKEN``); the Reef URL is ``--reef`` or
 ``REEF_URL``. The harness routes, which read the head and take the sends, are
 at ``--harness-url`` or ``REEF_HARNESS_URL``, by default the Reef URL: name the
-harness service of a split deployment there. It installs the harness's head in
+harness service of a split deployment there. ``--model`` is the model of a
+scenario that is new, which a Reef in front of a model provider needs. It installs the harness's head in
 a directory that this client owns. The artifact there is a plugin of the agent, and the agent's own
 commands, which the artifact names (``register``), install it, such as
 ``claude plugin install`` or ``pi install``: the agent then loads it in every

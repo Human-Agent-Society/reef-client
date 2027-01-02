@@ -31,7 +31,7 @@ import package is the inner [`reef_client/`](reef_client) directory:
   agent with the artifact Reef serves as a layer over the person's own
   configuration, which it never writes. `reef-client harness connect` sets a
   machine up in one command: it asks at most for the token and, when Reef
-  serves several, the harness; it installs the agent when it is missing, and
+  serves several, the harness, and `--model` names the model of a scenario that is new; it installs the agent when it is missing, and
   makes the agent's own command run through Reef. The Reef deployment decides the agent (its `evolution.adapter`). Each run syncs before the agent starts. When the agent exits,
   a background process sends what the session changed in the layer, such as
   Claude Code's memory, so the terminal is back at once. While a training
@@ -145,11 +145,11 @@ from reef_client import ReefClient
 
 scenario = "hello-reef"
 reef = ReefClient("http://127.0.0.1:8900", token=os.environ.get("REEF_TOKEN"), timeout_s=300)
-reef.create_scenario(scenario)
+reef.create_scenario(scenario, model="gpt-4o-mini")  # the model that your Reef or its provider serves
 reef.wait_for_inference(scenario, timeout_s=1800)
 after_commit_number = 0  # a new scenario has no training commit yet
 for step in range(3):
-    request = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}]}
+    request = {"model": "active", "messages": [{"role": "user", "content": "2+2?"}]}
     response, receipt = reef.inference_with_record(scenario, "/v1/chat/completions", request)
     score = float("4" in response["choices"][0]["message"]["content"])
     reef.report(scenario, {"score": score}, references=[receipt], check=True)
@@ -157,6 +157,9 @@ for step in range(3):
     after_commit_number = commit["commit_number"]
 ```
 
+- A scenario keeps the model that it was created with. A deployment that
+  trains weights of one model of its own takes no other: leave `model` out
+  there. In a model call, `active` is the version that the scenario serves.
 - `wait_for_commit` returns the first commit after `after_commit_number`
   that training made and that activated an artifact, so the scenario serves
   a new version. `operation=None` and `require_activated=False` widen the

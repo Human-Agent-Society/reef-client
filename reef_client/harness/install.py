@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from reef_client.client import ReefClient, ReefClientError
-from reef_client.headers import SCENARIO
+from reef_client.headers import scenario_header
 from reef_client.harness.agent import find_agent
 from reef_client.harness.files import digest, digest_of_file, file_pattern, held_back, synced_files
 from reef_client.harness.layout import (
@@ -187,7 +187,9 @@ class HarnessInstall:
             {"form": "client", "service_url": self.record["reef_url"], "root": str(self.directory.resolve()), **named}
         )
         try:
-            return self.harness_client.get(f"/reef/harness?{query}", extra_headers={SCENARIO: self.record["scenario"]})
+            return self.harness_client.get(
+                f"/reef/harness?{query}", extra_headers=scenario_header(self.record["scenario"])
+            )
         except ReefClientError as exc:
             if exc.status == 404:
                 raise self.not_found(exc) from exc
@@ -481,10 +483,20 @@ class HarnessInstall:
             if subprocess.run([agent, *command], capture_output=True, check=False).returncode != 0
         ]
 
-    def connect(self) -> dict[str, Any]:
-        """Create the scenario when it is new and install its head; the head's manifest. HarnessSyncError while an
-        agent session runs on the install."""
-        self.client.create_scenario(self.record["scenario"])
+    def connect(self, model: str | None = None) -> dict[str, Any]:
+        """Create the scenario when it is new, with ``model`` when given, and install its head; the head's manifest.
+        HarnessSyncError when Reef refuses to create one without a model, and while an agent session runs on the
+        install."""
+        try:
+            self.client.create_scenario(self.record["scenario"], model=model)
+        except ReefClientError as exc:
+            if exc.status != 400 or model is not None:
+                raise
+            # Reef says how its own commands and routes take the model, and not how this one does.
+            raise HarnessSyncError(
+                f"Reef did not create the scenario: {exc.message[:400]}. To name the model of a new scenario, connect "
+                "with --model MODEL"
+            ) from exc
         manifest = self.head()
         self.target(INSTALL_FILE)
         self.directory.mkdir(parents=True, exist_ok=True)

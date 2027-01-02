@@ -20,7 +20,7 @@ from reef_client._http import (
     send,
     with_query,
 )
-from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, SCENARIO, call_headers
+from reef_client.headers import ARTIFACT_VERSION, RECEIPT, RECIPE, call_headers, scenario_header
 from reef_client.errors import CODED_TEXT, ReefClientError, ReportCheckError
 
 if TYPE_CHECKING:
@@ -73,17 +73,20 @@ class ReefClient:
         artifact_id: str | None = None,
         component: str | None = None,
         serves: bool = True,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """``POST /reef/scenarios``: create the scenario ``name``, or read it when it exists; Reef's answer,
         ``{scenario, owner, components}`` and ``artifact_id`` for one component.
 
         ``owner`` owns the scenario's data items (default: ``name``). ``artifact_id`` is an artifact item of the owner
-        to start from, and ``component`` its component when the recipe has several. ``serves=False`` makes a scenario
+        to start from, and ``component`` its component when the recipe has several. ``model`` is the model that the
+        scenario serves: a Reef in front of a provider, such as ``reef serve --provider openai``, creates no scenario
+        without ``model`` or ``artifact_id``, and a scenario keeps its model. ``serves=False`` makes a scenario
         that trains but serves nothing. The body holds only the options given, so an older Reef takes a plain create.
         The route is idempotent: an existing scenario answers 200 with its current selections. A 409 is the service's
         scenario limit, not an existing scenario, so it raises.
         """
-        options = {"owner": owner, "artifact_id": artifact_id, "component": component}
+        options = {"owner": owner, "artifact_id": artifact_id, "component": component, "model": model}
         payload: dict[str, Any] = {"name": name, **{key: value for key, value in options.items() if value is not None}}
         if not serves:
             payload["serves"] = False
@@ -341,7 +344,7 @@ class ReefClient:
         extra_headers = with_call_headers(extra_headers, session_key, parent, tags)
         from reef_client.inference_stream import InferenceStream  # here, so a client that never streams loads no fold
 
-        sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
+        sent = {"Content-Type": "application/json", **scenario_header(scenario), **bearer(self.token)}
         response, headers = open_answer(
             "POST",
             f"{self.service_url}{path}",
@@ -447,7 +450,7 @@ class ReefClient:
         ):
             if value:
                 warn_ignored(name, instead)
-        sent = {"Content-Type": "application/json", SCENARIO: scenario, **bearer(self.token)}
+        sent = {"Content-Type": "application/json", **scenario_header(scenario), **bearer(self.token)}
         if recipe:
             sent[RECIPE] = recipe
         if artifact_version:
