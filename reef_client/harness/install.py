@@ -563,10 +563,17 @@ class HarnessInstall:
         that made an artifact. ``files`` are the person's own texts, which a merge may have changed in ``edits``.
 
         The record names the send before it goes out. A stop, or an answer that never comes, leaves it there, and the
-        next sync finds out whether Reef took it (``settle_sending``).
+        next sync finds out whether Reef took it (``settle_sending``). It names the head too: an artifact from before
+        the send does not show that Reef took it.
         """
         local = {path: files.get(path) for path in edits}
-        self.record["sending"] = {"artifact_id": artifact_id, "edits": dict(edits), "local": local}
+        head_id = self.head()["artifact_id"]
+        self.record["sending"] = {
+            "artifact_id": artifact_id,
+            "head_id": head_id,
+            "edits": dict(edits),
+            "local": local,
+        }
         self.save()
         sent = {path: text for path, text in {**base, **edits}.items() if text is not None}
         try:
@@ -616,8 +623,9 @@ class HarnessInstall:
     def settle_sending(self) -> None:
         """Find out whether Reef took a send whose answer never came, and record it.
 
-        Sending it again could publish what the person took back since, and add a line twice. The artifacts from the
-        head back to the base of the send tell: one of them holds the edits, or is its parent with the edits merged.
+        Sending it again could publish what the person took back since, and add a line twice. The artifacts that came
+        after the send tell: one of them holds the edits, or is its parent with the edits merged. An older one can hold
+        the same texts, which the head has lost since, so only the head itself counts then.
         """
         sending = self.record.get("sending")
         if not sending:
@@ -625,13 +633,14 @@ class HarnessInstall:
         edits = sending["edits"]
         base = self.manifest(sending["artifact_id"])
         before = harness_files(base)
+        older = self.ancestry(sending["head_id"], base["artifact_id"])
         manifest = self.head()
         taken = False
         while True:
             files = harness_files(manifest)
             taken = all(files.get(path) == text for path, text in edits.items())
             parent_id = manifest.get("parent_artifact_id")
-            if taken or parent_id is None or manifest["artifact_id"] == base["artifact_id"]:
+            if taken or parent_id is None or manifest["artifact_id"] in older:
                 break
             try:
                 parent = self.manifest(parent_id)
@@ -643,7 +652,7 @@ class HarnessInstall:
                 taken = all(files.get(path) == text for path, text in merged.items()) and any(
                     theirs.get(path) != text for path, text in merged.items()
                 )
-            if taken:
+            if taken or parent_id in older:
                 break
             manifest = parent
         if taken:
@@ -652,6 +661,19 @@ class HarnessInstall:
         else:
             del self.record["sending"]
             self.save()
+
+    def ancestry(self, artifact_id: str, base_id: str) -> set[str]:
+        """The ids of ``base_id``, of ``artifact_id`` and of those before it, back to ``base_id`` or to the first that
+        Reef keeps."""
+        found = {base_id}
+        following: str | None = artifact_id
+        while following is not None and following not in found:
+            found.add(following)
+            try:
+                following = self.manifest(following).get("parent_artifact_id")
+            except HarnessSyncError:  # Reef keeps it no more
+                break
+        return found
 
     def unsent(self) -> list[str]:
         """The harness files whose changes Reef is not known to have: those ``changed``, and those of a send whose
