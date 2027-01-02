@@ -702,7 +702,17 @@ class Relay:
             # The head is committed: an upstream failure becomes an error
             # event, a buffered completion is re-synthesized as SSE.
             error = completion.get("error") if isinstance(completion, dict) else None
-            if response.status >= 400 or not isinstance(completion, dict) or isinstance(error, dict):
+            # A response that failed is an answer of its protocol, with its ID and the error that it names.
+            failed_response = (
+                self.stream_path.endswith("/v1/responses")
+                and isinstance(completion, dict)
+                and completion.get("object") == "response"
+            )
+            if (
+                response.status >= 400
+                or not isinstance(completion, dict)
+                or (isinstance(error, dict) and not failed_response)
+            ):
                 detail = payload.decode("utf-8", "replace")[:2048] or "empty upstream response"
                 self.stream_error(
                     detail, status=response.status if response.status >= 400 else 502, upstream_error=error

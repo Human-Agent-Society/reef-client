@@ -16,9 +16,10 @@ import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any, NoReturn
 
-from reef_client.upstream import UpstreamPool, ask, at_its_end
+from reef_client.upstream import UpstreamPool, WholeHeadResponse, ask, at_its_end
 from reef_client.upstream import settle as settle_connection
 
 #: The connections to Reef that wait for the next call of this process, whichever client makes it.
@@ -122,8 +123,22 @@ def settle(response: Any) -> None:
             connection.close()
 
 
+def checks_heads(made: Callable[..., http.client.HTTPConnection]) -> Callable[..., http.client.HTTPConnection]:
+    """``made``, which makes a connection, with ``WholeHeadResponse`` for its responses."""
+
+    def connection(*args: Any, **settings: Any) -> http.client.HTTPConnection:
+        fresh = made(*args, **settings)
+        fresh.response_class = WholeHeadResponse
+        return fresh
+
+    return connection
+
+
 class KeptHTTP(urllib.request.HTTPHandler):
     """The ``HTTPHandler`` of ``urllib``, with ``kept_open`` for a request that goes straight to its host."""
+
+    def do_open(self, http_class: Any, req: urllib.request.Request, **settings: Any) -> Any:
+        return super().do_open(checks_heads(http_class), req, **settings)
 
     def http_open(self, req: urllib.request.Request) -> Any:
         if req.has_proxy():
@@ -171,7 +186,12 @@ class HTTPSAtFirstUse(urllib.request.BaseHandler):
         if self.handler is None:
             if not hasattr(urllib.request, "HTTPSHandler"):  # a Python built without ssl
                 raise urllib.error.URLError("this Python has no ssl module, so it cannot call an https address")
-            handler = urllib.request.HTTPSHandler()
+
+            class Handler(urllib.request.HTTPSHandler):
+                def do_open(self, http_class: Any, req: urllib.request.Request, **settings: Any) -> Any:
+                    return super().do_open(checks_heads(http_class), req, **settings)
+
+            handler = Handler()
             handler.add_parent(self.parent)
             self.handler = handler
         return self.handler

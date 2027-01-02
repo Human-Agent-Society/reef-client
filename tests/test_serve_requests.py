@@ -56,6 +56,10 @@ class _Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/responses?good=true":
             payload = json.dumps(RESPONSE).encode()
             self.send_response(200)
+        elif self.path == "/v1/responses?failed=true":
+            payload = json.dumps(FAILED_RESPONSE).encode()
+            self.send_response(200)
+            self.send_header("x-reef-agent-record-id", "record-1")
         else:
             payload = json.dumps(COMPLETION).encode()
             self.send_response(200)
@@ -618,3 +622,18 @@ def test_a_buffered_response_streams_as_responses_events(proxy) -> None:
     assert [e["delta"] for e in events if e["type"] == "response.output_text.delta"] == ["four"]
     assert events[-1]["type"] == "response.completed"
     assert fold_stream(events) == RESPONSE
+
+
+FAILED_RESPONSE = {**RESPONSE, "status": "failed", "error": {"code": "server_error", "message": "broke"}}
+
+
+def test_a_buffered_response_that_failed_keeps_its_id_its_error_and_its_receipt(proxy) -> None:
+    port, _ = proxy
+    _, body = call(port, "POST", "/v1/responses?failed=true", b'{"stream":true}')
+    events = list(stream_events([body]))
+    assert [events[0]["type"], events[-1]["type"]] == ["response.created", "response.failed"]
+    assert events[0]["response"]["error"] is None
+    assert events[-1]["response"] == FAILED_RESPONSE
+    # The OpenAI SDKs raise for a top-level ``error``, where the same answer without streaming is a response.
+    assert "error" not in events[-1]
+    assert events[-1]["reef"] == {"agent_record_id": "record-1"}
