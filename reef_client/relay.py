@@ -11,6 +11,7 @@ import contextlib
 import functools
 import http.client
 import json
+import re
 import socket
 import threading
 import time
@@ -85,6 +86,101 @@ class UnreadStream(SSEAccumulator):
 
     def read_frame(self, frame: bytes) -> None:
         pass
+
+
+#: The most bytes of one read of a stream, and the longest line of a chunked body: a size, or a trailer.
+READ_SIZE = 65536
+_CHUNK_SIZE = re.compile(rb"[ \t]*([0-9A-Fa-f]{1,20})[ \t]*(?:;[^\r\n]*)?\r?\n")
+
+
+class ChunkedBody:
+    """The chunked body of ``response``, in pieces that each hold all that one read of the connection brought.
+
+    ``HTTPResponse.read1`` gives one chunk for each call, and an engine writes each event as a chunk. A relay that
+    fell behind then reads, and writes, once for each event that already waits. Here they go on together.
+
+    Values: ``rest`` is a part of a size line or of a trailer, whose end has not come. ``left`` counts the bytes that
+    the current chunk still has, with the CRLF after them: the last two are that CRLF. ``in_trailers`` is true after
+    the chunk of no bytes. ``failure`` is what is wrong with the body, raised once the bytes before it were read.
+    """
+
+    def __init__(self, response: http.client.HTTPResponse) -> None:
+        self.response = response
+        self.rest = b""
+        self.left = 0
+        self.in_trailers = False
+        self.failure: http.client.HTTPException | None = None
+
+    def read(self) -> bytes:
+        """The bytes of the body that came, or none after its end. ``HTTPException`` for a body that is not chunks,
+        or that ends early."""
+        while not self.response.isclosed():
+            if self.failure is not None:
+                raise self.failure
+            data = self.response.fp.read1(READ_SIZE)
+            if not data:
+                if not self.in_trailers:
+                    raise http.client.IncompleteRead(b"")
+                # Some servers close after the last chunk without the empty line: ``HTTPResponse`` takes it as whole.
+                self.response._close_conn()  # type: ignore[attr-defined]
+                break
+            pieces: list[bytes] = []
+            try:
+                self.decode(self.rest + data if self.rest else data, pieces)
+            except http.client.HTTPException as exc:
+                self.failure = exc  # after the bytes that came before it
+            if pieces:
+                return pieces[0] if len(pieces) == 1 else b"".join(pieces)
+        return b""
+
+    def decode(self, data: bytes, pieces: list[bytes]) -> None:
+        """Add to ``pieces`` the bytes of the body in ``data``, which follows what was decoded before."""
+        at, end = 0, len(data)
+        self.rest = b""
+        while at < end:
+            left = self.left
+            if left:
+                stop = at + left
+                if left > 2:
+                    pieces.append(data[at : stop - 2])
+                if stop > end:
+                    self.left = stop - end
+                    # The first of the two bytes after the chunk may be here and the second still to come.
+                    self.check_line_end(data[max(stop - 2, at) : end], 2 - min(left, 2))
+                    return
+                if data[stop - 2 : stop] != b"\r\n":
+                    self.check_line_end(data[max(stop - 2, at) : stop], 2 - min(left, 2))
+                self.left = 0
+                at = stop
+                continue
+            if self.in_trailers:
+                line_end = data.find(b"\n", at)
+                if line_end < 0:
+                    break
+                if data[at : line_end + 1] in (b"\r\n", b"\n"):
+                    # As ``HTTPResponse`` does at the end of a body: its connection can take the next request.
+                    self.response._close_conn()  # type: ignore[attr-defined]
+                    return
+                at = line_end + 1
+                continue
+            size = _CHUNK_SIZE.match(data, at)
+            if size is None:
+                if b"\n" in data[at:]:
+                    raise http.client.HTTPException(f"a chunk without a size: {data[at : at + 20]!r}")
+                break
+            at = size.end()
+            length = int(size[1], 16)
+            self.left = length + 2 if length else 0
+            self.in_trailers = not length
+        if end - at > READ_SIZE:
+            raise http.client.LineTooLong("chunk size")
+        self.rest = data[at:]
+
+    @staticmethod
+    def check_line_end(found: bytes, start: int) -> None:
+        """Raise unless ``found`` is what CRLF has from ``start`` on."""
+        if b"\r\n"[start : start + len(found)] != found:
+            raise http.client.HTTPException("a chunk is longer than it says")
 
 
 #: The seconds without traffic before the first probe of an upstream connection, and between two probes.
@@ -318,8 +414,10 @@ class Relay:
         two events after it, when the caller knows: the heartbeat writes only there."""
         with self.writing:
             if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
-                with contextlib.suppress(*CLIENT_GONE):
+                try:  # noqa: SIM105 - ``contextlib.suppress`` costs more than the rest of this for each event
                     self.client.wfile.flush()
+                except CLIENT_GONE:
+                    pass
             if between_events is not None:
                 self.between_events = between_events
 
@@ -625,10 +723,13 @@ class Relay:
 
         accumulator = SSEAccumulator() if self.read_streams else UnreadStream()
         failure = None
+        # Each read returns what has arrived, so a streamed reply reaches the agent as it is written. The answer to a
+        # HEAD names a framing and has no body.
+        is_chunked = response.chunked and self.client.command != "HEAD"
+        read = ChunkedBody(response).read if is_chunked else functools.partial(response.read1, READ_SIZE)
         while True:
             try:
-                # read1 returns what has arrived, so a streamed reply reaches the agent as it is written.
-                chunk = response.read1(16384)
+                chunk = read()
             except UPSTREAM_ERRORS as exc:
                 failure = f"reef-client serve: the upstream stopped in its stream: {exc!r}"
                 if accumulator.decoder.buffer:
@@ -638,9 +739,12 @@ class Relay:
                 break
             if not chunk:
                 break
-            accumulator.feed(chunk)
-            # The decoder holds the bytes of an event that has not ended: a heartbeat there would be text of it.
-            self.write_chunk(chunk, between_events=not accumulator.decoder.buffer)
+            with self.writing:
+                # The client gets the events before the relay reads them.
+                self.write_chunk(chunk)
+                accumulator.feed(chunk)
+                # The decoder holds the bytes of an event that has not ended: a heartbeat there would be text of it.
+                self.between_events = not accumulator.decoder.buffer
         accumulator.finish()
         return accumulator, failure
 
