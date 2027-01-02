@@ -3,7 +3,8 @@
 Two directions, both stdlib-only:
 
 * ``synthesize_sse_events`` re-emits one buffered chat completion as
-  ``chat.completion.chunk`` events. Training capture forces non-streaming
+  ``chat.completion.chunk`` events, ``response_events`` a Responses reply and
+  ``message_events`` a Messages reply as the events of their protocols. Training capture forces non-streaming
   upstream (the complete response is needed for trajectory capture), but
   streaming clients must still receive a protocol-valid stream.
 * ``SSEAccumulator`` does the inverse: it consumes the bytes of a live stream
@@ -41,34 +42,157 @@ REASONING_FIELDS = ("reasoning", "reasoning_content")
 MESSAGE_FIELDS = ("role", "content", "tool_calls")
 
 
+def named_event(kind: str, fields: Mapping[str, Any]) -> str:
+    """One event of a protocol that names its events: Messages and Responses."""
+    return f"event: {kind}\ndata: {json.dumps({'type': kind, **fields})}\n\n"
+
+
 def message_events(message: Mapping[str, Any], receipt: str | None) -> Iterator[str]:
-    """Emit a buffered Messages reply, with one delta per text or tool input block."""
-
-    def emit(kind: str, **fields: Any) -> str:
-        data = json.dumps({"type": kind, **fields})
-        return f"event: {kind}\ndata: {data}\n\n"
-
+    """Emit a buffered Messages reply: each text, thinking, signature, citation and tool input in one delta, after a
+    ``content_block_start`` without it, and every other block whole in its start."""
     start = dict(message)
     blocks = objects(start.pop("content", None))
     stop = {key: start.get(key) for key in ("stop_reason", "stop_sequence")}
-    start.update(content=[], stop_reason=None, stop_sequence=None)
-    yield emit("message_start", message=start)
+    # The SDKs replace these with what ``message_delta`` says, or with null when it does not name them.
+    stop.update({key: start[key] for key in ("stop_details", "container") if key in start})
+    ending = {"context_management": start.pop("context_management")} if "context_management" in start else {}
+    start.update(dict.fromkeys(stop), content=[])
+    yield named_event("message_start", {"message": start})
     for index, content in enumerate(blocks):
         block = dict(content)
-        delta = None
-        if block.get("type") == "text" and isinstance(block.get("text"), str):
-            delta = {"type": "text_delta", "text": block["text"]}
-            block["text"] = ""
-        elif block.get("type") in ("tool_use", "server_tool_use") and isinstance(block.get("input"), dict):
-            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        kind = block.get("type")
+        deltas: list[dict[str, Any]] = []
+        for field in {"text": ("text",), "thinking": ("thinking", "signature")}.get(str(kind), ()):
+            if isinstance(block.get(field), str):
+                if block[field]:
+                    deltas.append({"type": f"{field}_delta", field: block[field]})
+                block[field] = ""
+        if kind == "text" and isinstance(block.get("citations"), list):
+            deltas += [{"type": "citations_delta", "citation": citation} for citation in block["citations"]]
+            block["citations"] = []
+        elif kind in ("tool_use", "server_tool_use") and isinstance(block.get("input"), dict):
+            deltas.append({"type": "input_json_delta", "partial_json": json.dumps(block["input"])})
             block["input"] = {}
-        yield emit("content_block_start", index=index, content_block=block)
-        if delta is not None:
-            yield emit("content_block_delta", index=index, delta=delta)
-        yield emit("content_block_stop", index=index)
-    yield emit("message_delta", delta=stop, usage=message.get("usage", {}))
-    metadata = {"reef": {"agent_record_id": receipt}} if receipt is not None else {}
-    yield emit("message_stop", **metadata)
+        yield named_event("content_block_start", {"index": index, "content_block": block})
+        for delta in deltas:
+            yield named_event("content_block_delta", {"index": index, "delta": delta})
+        yield named_event("content_block_stop", {"index": index})
+    yield named_event("message_delta", {"delta": stop, "usage": message.get("usage", {}), **ending})
+    yield named_event("message_stop", receipt_fields(receipt))
+
+
+def receipt_fields(receipt: str | None) -> dict[str, Any]:
+    """Reef's receipt as the fields of the event that ends a stream."""
+    return {"reef": {"agent_record_id": receipt}} if receipt is not None else {}
+
+
+#: The event that ends the stream of a response with this status; ``response.completed`` for any other status.
+RESPONSE_ENDS = {
+    "incomplete": "response.incomplete",
+    "cancelled": "response.incomplete",
+    "failed": "response.failed",
+    # A background response, which the request does not wait for.
+    "queued": "response.queued",
+    "in_progress": "response.in_progress",
+}
+#: The text field of each item type that streams one, and the name of its events.
+ITEM_TEXTS = {
+    "function_call": ("arguments", "response.function_call_arguments"),
+    "mcp_call": ("arguments", "response.mcp_call_arguments"),
+    "custom_tool_call": ("input", "response.custom_tool_call_input"),
+}
+#: The same for each type of content part, and for the parts of a reasoning item's summary.
+PART_TEXTS = {
+    "output_text": ("text", "response.output_text"),
+    "refusal": ("refusal", "response.refusal"),
+    "reasoning_text": ("text", "response.reasoning_text"),
+    "summary_text": ("text", "response.reasoning_summary_text"),
+}
+
+
+def response_events(response: Mapping[str, Any], receipt: str | None) -> Iterator[str]:
+    """Emit a buffered Responses reply, with one delta per text, refusal, reasoning text or call input.
+
+    An item and a part start without what their later events bring, and end as the reply has them. The last event
+    holds the whole reply, and the receipt.
+    """
+    events = (
+        ("response.created", {"response": unfinished_response(response)}),
+        *(event for index, item in enumerate(objects(response.get("output"))) for event in item_events(index, item)),
+        (RESPONSE_ENDS.get(str(response.get("status")), "response.completed"), {"response": response}),
+    )
+    last = len(events) - 1
+    for number, (kind, fields) in enumerate(events):
+        ending = receipt_fields(receipt) if number == last else {}
+        yield named_event(kind, {"sequence_number": number, **fields, **ending})
+
+
+def unfinished_response(response: Mapping[str, Any]) -> dict[str, Any]:
+    """``response`` as it was before its first output."""
+    start = {**response, "output": []}
+    if start.get("status") != "queued":
+        start["status"] = "in_progress"
+    for field in ("completed_at", "error", "incomplete_details", "usage"):
+        if field in start:
+            start[field] = None
+    return start
+
+
+def item_events(index: int, item: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """The events of the output item at ``index``, by their type and their other fields."""
+    start = dict(item)
+    if "status" in start:
+        start["status"] = "in_progress"
+    at = {"output_index": index, "item_id": item.get("id") or item.get("call_id") or ""}
+    inner: list[tuple[str, dict[str, Any]]] = []
+    if item.get("type") in ("message", "reasoning"):
+        for field, part_kind, index_name in (
+            ("summary", "response.reasoning_summary_part", "summary_index"),
+            ("content", "response.content_part", "content_index"),
+        ):
+            if isinstance(item.get(field), list):
+                start[field] = []
+                for part_index, part in enumerate(objects(item[field])):
+                    inner += part_events(part_kind, {**at, index_name: part_index}, part)
+    elif item.get("type") in ITEM_TEXTS:
+        field, name = ITEM_TEXTS[item["type"]]
+        if isinstance(item.get(field), str):
+            start[field] = ""
+            inner += text_events(name, at, field, item[field])
+    yield "response.output_item.added", {"output_index": index, "item": start}
+    yield from inner
+    yield "response.output_item.done", {"output_index": index, "item": item}
+
+
+def part_events(name: str, at: Mapping[str, Any], part: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """The events of one content or summary part, whose own events are ``name`` and whose place is ``at``."""
+    start = dict(part)
+    inner: list[tuple[str, dict[str, Any]]] = []
+    field, text_name = PART_TEXTS.get(str(part.get("type")), ("", ""))
+    if isinstance(part.get(field), str):
+        start[field] = ""
+        extra = {}
+        if part["type"] == "output_text":
+            extra["logprobs"] = part.get("logprobs") or []
+            start.update({key: [] for key in ("annotations", "logprobs") if isinstance(part.get(key), list)})
+        inner += text_events(text_name, at, field, part[field], extra)
+        if part["type"] == "output_text":
+            inner += [
+                ("response.output_text.annotation.added", {**at, "annotation_index": number, "annotation": annotation})
+                for number, annotation in enumerate(objects(part.get("annotations")))
+            ]
+    yield f"{name}.added", {**at, "part": start}
+    yield from inner
+    yield f"{name}.done", {**at, "part": part}
+
+
+def text_events(
+    name: str, at: Mapping[str, Any], field: str, text: str, extra: Mapping[str, Any] | None = None
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """The one delta of ``text``, unless it is empty, and its end, which names the text ``field``."""
+    if text:
+        yield f"{name}.delta", {**at, "delta": text, **(extra or {})}
+    yield f"{name}.done", {**at, field: text, **(extra or {})}
 
 
 def synthesize_sse_events(

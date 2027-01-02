@@ -80,7 +80,9 @@ import package is the inner [`reef_client/`](reef_client) directory:
   response), which stand alone.
 - [`sse.py`](reef_client/sse.py) converts between buffered chat completions
   and OpenAI-style SSE chunk streams in both directions
-  (`synthesize_sse_events` / `SSEAccumulator`, which folds with `StreamFold`).
+  (`synthesize_sse_events` / `SSEAccumulator`, which folds with `StreamFold`),
+  and buffered Responses and Messages replies into the events of their
+  protocols.
 - [`serve.py`](reef_client/serve.py) is serve mode: a local sidecar that
   agents treat as their model endpoint (`reef-client serve`, or
   `python -m reef_client.serve`),

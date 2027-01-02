@@ -331,7 +331,8 @@ class StreamFold:
     never reaches the agent, which then sends the model a history without it.
 
     - **Chat Completions chunks.** Content, tool names and arguments add up by
-      choice index and tool-call index. Extra fields of a tool call and its
+      choice index and tool-call index. Content that a stream sends as lists
+      of parts is a list (:func:`joined_content`). Extra fields of a tool call and its
       function keep their last values. ``reasoning_details`` fragments join by
       their index or id (:class:`ReasoningDetails`). Every other delta
       field keeps its own name. Text and lists add up. Objects keep the
@@ -441,7 +442,7 @@ class StreamFold:
                 delta = object_of(delta)
             if delta.get("role"):
                 slot["role"] = delta["role"]
-            if isinstance(delta.get("content"), str):
+            if isinstance(delta.get("content"), (str, list)):
                 slot["content"].append(delta["content"])
             if isinstance(delta.get("reasoning_details"), list):
                 slot["reasoning_details"].add(delta["reasoning_details"])
@@ -644,7 +645,7 @@ class StreamFold:
         choices = []
         for index in in_order(self.choices):
             slot = self.choices[index]
-            message: dict[str, Any] = {"role": slot["role"] or "assistant", "content": "".join(slot["content"])}
+            message: dict[str, Any] = {"role": slot["role"] or "assistant", "content": joined_content(slot["content"])}
             message.update({field: value for field, value in summed_fields(slot["fields"]).items() if value != ""})
             if slot["reasoning_details"].details:
                 message["reasoning_details"] = slot["reasoning_details"].value
@@ -682,6 +683,44 @@ class StreamFold:
         if self.usage is not None:
             completion["usage"] = self.usage
         return completion
+
+
+def joined_content(pieces: Sequence[str | list[Any]]) -> str | list[Any]:
+    """The ``content`` that the deltas ``pieces`` make together: text when each is text, else a list of parts.
+
+    Mistral's reasoning models send lists of parts while they think, and then text. In a list, text is a ``text`` part.
+    """
+    if not any(isinstance(piece, list) for piece in pieces):
+        return "".join(piece for piece in pieces if isinstance(piece, str))
+    lists = [
+        piece if isinstance(piece, list) else [{"type": "text", "text": piece}] for piece in pieces if piece != ""
+    ]
+    return joined_parts(lists, {"text": str, "thinking": list})
+
+
+def joined_parts(lists: Iterable[Sequence[Any]], joins: Mapping[str, type]) -> list[Any]:
+    """The parts of ``lists`` in order. The first part of a list continues the last part before it when both are of one
+    type that ``joins`` names, and hold a value of its class under that name. The values add up, and each other field
+    keeps its last value that is not null. The texts within joined ``thinking`` parts add up in the same way."""
+    #: Each part, with the type that it joins by and its values so far, or with None.
+    parts: list[tuple[Any, str | None, list[Any]]] = []
+    for items in lists:
+        for position, item in enumerate(items):
+            name = item.get("type") if isinstance(item, Mapping) else None
+            if not isinstance(name, str) or name not in joins or not isinstance(item.get(name), joins[name]):
+                parts.append((item, None, []))
+            elif position == 0 and parts and parts[-1][1] == name:
+                kept, _, values = parts[-1]
+                kept.update({field: value for field, value in item.items() if value is not None or field not in kept})
+                values.append(item[name])
+            else:
+                parts.append((dict(item), name, [item[name]]))
+    return [
+        part
+        if name is None
+        else {**part, name: "".join(values) if name == "text" else joined_parts(values, {"text": str})}
+        for part, name, values in parts
+    ]
 
 
 def objects(value: Any) -> list[Mapping[str, Any]]:

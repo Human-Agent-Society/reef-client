@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from reef_client.headers import RECEIPT
-from reef_client.sse import SSEAccumulator, message_events, synthesize_sse_events
+from reef_client.sse import SSEAccumulator, message_events, response_events, synthesize_sse_events
 from reef_client.upstream import UpstreamPool, ask, at_its_end, settle
 
 if TYPE_CHECKING:
@@ -507,6 +507,8 @@ class Relay:
         events: Iterable[str]
         if self.stream_path.endswith("/v1/messages"):
             events = message_events(completion, receipt)
+        elif self.stream_path.endswith("/v1/responses"):
+            events = response_events(completion, receipt)
         else:
             events = synthesize_sse_events(completion, include_usage=include_usage, agent_record_id=receipt)
         for event in events:
