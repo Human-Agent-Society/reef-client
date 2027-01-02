@@ -33,7 +33,7 @@ ALLOWED = {
     "provider_protocol": {"sse_frames", "stream_fold"},
     "sse": {"sse_frames", "stream_fold"},
     # Serve mode: the relay and the capture store stand alone, and only ``serve`` knows both.
-    "record_import": {"headers"},
+    "record_import": {"_http", "errors", "headers"},
     "relay": {"headers", "sse", "upstream"},
     "serve": {"capture", "relay", "upstream"},
     # The harness command: each module of the package, lowest first.

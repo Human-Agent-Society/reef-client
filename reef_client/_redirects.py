@@ -16,7 +16,7 @@ import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, NoReturn
 
 from reef_client.upstream import UpstreamPool, ask, at_its_end
 from reef_client.upstream import settle as settle_connection
@@ -61,15 +61,49 @@ def kept_open(request: urllib.request.Request, scheme: str, **connection_argumen
             send=send,
             receive=http.client.HTTPConnection.getresponse,
         )
-    except http.client.HTTPException:
-        raise
-    except OSError as error:  # as ``do_open`` raises a connection that fails
-        raise urllib.error.URLError(error) from error
+    except Exception as error:
+        raise_failure(error)
     answer: Any = response
     answer.url = request.get_full_url()
     answer.msg = response.reason  # where the callers of ``urllib`` read the reason
     answer.kept_connection = connection
     return response
+
+
+@functools.cache
+def failure_class(kind: Any) -> Any:
+    """The ``URLError`` that is a ``kind``, a class of exceptions, too, under its name."""
+
+    def reduce(self: Any) -> tuple[Any, ...]:  # the class is in no module, where ``pickle`` would look for it
+        return url_error, (self.reason,)
+
+    return type(kind.__name__, (urllib.error.URLError, kind), {"__reduce__": reduce, "__module__": kind.__module__})
+
+
+def url_error(error: Exception) -> Exception:
+    """The ``URLError`` for ``error``, which is its ``reason``: an instance of the class of ``error`` too, with its
+    attributes."""
+    kind = failure_class(type(error))
+    failure: Any = kind.__new__(kind)
+    failure.__dict__.update(error.__dict__)
+    failure.args, failure.reason = (error,), error  # as ``URLError`` has them
+    if isinstance(error, OSError):
+        failure.errno, failure.strerror = error.errno, error.strerror
+    return failure
+
+
+def raise_failure(error: Exception) -> NoReturn:
+    """Raise ``error``, which ended a call, as the ``URLError`` that the callers of this package handle.
+
+    ``urllib`` raises a ``URLError`` only until it has sent the request. An answer that does not come, is cut, or is
+    not HTTP raises what ``http.client`` and the socket raise. ``url_error`` makes one that an ``except`` of either
+    handles. Any other error is raised as it is, and so is ``InvalidURL``, which is a mistake in the address.
+    """
+    if isinstance(error, (OSError, http.client.HTTPException)) and not isinstance(
+        error, (urllib.error.URLError, http.client.InvalidURL)
+    ):
+        raise url_error(error) from error
+    raise error
 
 
 def settle(response: Any) -> None:

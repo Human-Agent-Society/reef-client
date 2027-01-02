@@ -11,11 +11,12 @@ import os
 import sys
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import SplitResult, urlsplit
 
+from reef_client._http import json_answer, send
+from reef_client.errors import ReefClientError, is_transient
 from reef_client.headers import SCENARIO, USER_AGENT
 
 #: Reef's record import routes refuse a larger request body (1 MiB before Reef PR #846).
@@ -40,7 +41,13 @@ def record_batches(source: BinaryIO, *, batch_size: int, max_bytes: int) -> Iter
             raise ValueError(f"invalid JSONL record at byte {end_offset}") from exc
         if not isinstance(record, dict):
             raise ValueError(f"JSONL record at byte {end_offset} must be an object")
-        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        missing = [name for name in ("agent_record_id", "request_type") if name not in record]
+        if missing:
+            raise ValueError(f"JSONL record at byte {end_offset} has no {' and no '.join(missing)}")
+        try:
+            encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError) as exc:  # NaN, an infinity, half of a surrogate pair, or nested too deep
+            raise ValueError(f"JSONL record at byte {end_offset} cannot be sent as JSON: {exc}") from exc
         if len(prefix) + len(encoded) + len(suffix) > max_bytes:
             raise ValueError(f"JSONL record at byte {end_offset} exceeds the batch byte limit")
         extra_bytes = len(encoded) + bool(records)
@@ -56,8 +63,7 @@ def record_batches(source: BinaryIO, *, batch_size: int, max_bytes: int) -> Iter
 
 
 def upload_batch(
-    connection: http.client.HTTPConnection,
-    path: str,
+    url: str,
     headers: Mapping[str, str],
     body: bytes,
     *,
@@ -74,26 +80,26 @@ def upload_batch(
         for record in json.loads(body)["records"]
     ]
     for attempt in range(max_retries + 1):
-        delay_seconds = min(2**attempt, 30)
+        delay_s = float(min(2**attempt, 30))
         try:
-            connection.request("POST", path, body=body, headers=dict(headers))
-            response = connection.getresponse()
-            response_body = response.read()
-            if response.status == 200:
-                result = json.loads(response_body)
-                if not isinstance(result, dict) or result.get("records") != expected:
-                    raise ValueError("batch response did not acknowledge the submitted records")
-                return
-            if response.status not in (408, 429, 500, 502, 503, 504) or attempt == max_retries:
-                raise ValueError(f"batch rejected with HTTP {response.status}; import progress was not advanced")
-            retry_after = response.getheader("Retry-After", "")
-            if retry_after.isdecimal():
-                delay_seconds = min(int(retry_after), 60)
-        except (OSError, http.client.HTTPException):
-            connection.close()
+            answer, _ = send("POST", url, headers=headers, body=body, timeout_s=60)
+            result = json_answer(answer)
+            if not isinstance(result, dict) or result.get("records") != expected:
+                raise ValueError("batch response did not acknowledge the submitted records")
+            return
+        except ReefClientError as error:
+            if attempt == max_retries or not is_transient(error):
+                request_id = f" (request ID {error.request_id})" if error.request_id else ""
+                raise ValueError(
+                    f"batch rejected with HTTP {error.status}; import progress was not advanced: "
+                    f"{error.message[:2000]}{request_id}"
+                ) from error
+            if error.retry_after_s is not None:
+                delay_s = min(error.retry_after_s, 60)
+        except OSError:
             if attempt == max_retries:
                 raise
-        time.sleep(delay_seconds)
+        time.sleep(delay_s)
 
 
 def save_progress(path: Path, state: dict[str, object]) -> None:
@@ -111,6 +117,7 @@ def checked_destination(url: str) -> SplitResult:
     destination = urlsplit(url)
     if destination.scheme not in ("http", "https") or not destination.hostname:
         raise ValueError("url must be an HTTP(S) Reef base URL")
+    _ = destination.port  # raises ``ValueError`` for a port that is no number
     if destination.username or destination.password or destination.query or destination.fragment:
         raise ValueError("url must not contain credentials, a query or a fragment; use REEF_TOKEN")
     return destination
@@ -196,36 +203,30 @@ def import_records_file(
         headers = {SCENARIO: scenario, "Content-Type": "application/json", "User-Agent": USER_AGENT}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        connection_type = http.client.HTTPSConnection if destination.scheme == "https" else http.client.HTTPConnection
-        # ``checked_destination`` refused an address without a host.
-        with closing(connection_type(destination.hostname or "", destination.port, timeout=60)) as connection:
-            for body, end_offset, batch_count in record_batches(
-                source, batch_size=batch_size, max_bytes=max_batch_bytes
+        for body, end_offset, batch_count in record_batches(source, batch_size=batch_size, max_bytes=max_batch_bytes):
+            current_stat = os.fstat(source.fileno())
+            if (current_stat.st_size, current_stat.st_mtime_ns) != (
+                initial_stat.st_size,
+                initial_stat.st_mtime_ns,
             ):
-                current_stat = os.fstat(source.fileno())
-                if (current_stat.st_size, current_stat.st_mtime_ns) != (
-                    initial_stat.st_size,
-                    initial_stat.st_mtime_ns,
-                ):
-                    raise ValueError("source file changed during import")
-                try:
-                    upload_batch(
-                        connection,
-                        destination.path + "/reef/records/batch",
-                        headers,
-                        body,
-                        scenario=scenario,
-                        max_retries=max_retries,
-                    )
-                except (ValueError, KeyError) as exc:
-                    raise ValueError(f"import stopped at byte {offset}: {exc}") from exc
-                offset = end_offset
-                count += batch_count
-                save_progress(progress_path, {**identity, "offset": offset, "count": count})
-                print(
-                    f"Acknowledged {count} records ({offset}/{initial_stat.st_size} bytes)",
-                    file=sys.stderr,
+                raise ValueError("source file changed during import")
+            try:
+                upload_batch(
+                    f"{destination.scheme}://{destination.netloc}{destination.path}/reef/records/batch",
+                    headers,
+                    body,
+                    scenario=scenario,
+                    max_retries=max_retries,
                 )
+            except ValueError as exc:
+                raise ValueError(f"import stopped at byte {offset}: {exc}") from exc
+            offset = end_offset
+            count += batch_count
+            save_progress(progress_path, {**identity, "offset": offset, "count": count})
+            print(
+                f"Acknowledged {count} records ({offset}/{initial_stat.st_size} bytes)",
+                file=sys.stderr,
+            )
         return count
 
 

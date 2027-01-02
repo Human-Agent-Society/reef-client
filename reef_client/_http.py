@@ -8,10 +8,12 @@ reads the answer the same way. ``urllib`` honors the proxy variables of the envi
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 from reef_client.errors import ReefClientError, is_transient
 from reef_client.headers import USER_AGENT
@@ -46,15 +48,16 @@ def send(
     url: str,
     *,
     headers: Mapping[str, str],
-    body: Mapping[str, Any] | None = None,
+    body: Mapping[str, Any] | bytes | None = None,
     timeout_s: float,
 ) -> tuple[bytes, dict[str, str]]:
     """Send one request and return the answer's bytes and its headers, their names in lower case.
 
-    ``body`` goes as JSON with its ``Content-Type``, and the request names this package as its ``User-Agent``
+    ``body`` goes as JSON with its ``Content-Type`` (``bytes`` are JSON already), and the request names this package as its ``User-Agent``
     (``reef_client.headers.USER_AGENT``) unless ``headers`` name another. An answer of 400 or more raises ``ReefClientError``, and so
     does a redirect that the client does not follow (``reef_client._redirects.SameOriginRedirects``); a connection
-    that fails raises the ``OSError`` of ``urllib``. ``ValueError`` for an address that is not ``http`` or
+    that fails, at any point up to the end of the answer, raises ``urllib.error.URLError``, an ``OSError``
+    (``reef_client._redirects.raise_failure``). ``ValueError`` for an address that is not ``http`` or
     ``https``: ``urllib`` would open a file or an FTP address too.
     """
     response, answered = open_answer(method, url, headers=headers, body=body, timeout_s=timeout_s)
@@ -71,10 +74,16 @@ class OpenAnswer:
         self.closed = False
 
     def read(self, size: int | None = None) -> bytes:
-        return self.response.read(size)
+        try:
+            return self.response.read(size)
+        except Exception as error:
+            fail(error)
 
     def read1(self, size: int = -1) -> bytes:
-        return self.response.read1(size)
+        try:
+            return self.response.read1(size)
+        except Exception as error:
+            fail(error)
 
     def drain(self, within_s: float = 0.05, limit: int = 65536) -> None:
         """Read what is left of the body when it comes at once, so that ``close`` can keep the connection.
@@ -114,12 +123,36 @@ class OpenAnswer:
         self.close()
 
 
+def fail(error: Exception) -> NoReturn:
+    """``reef_client._redirects.raise_failure``, whose module is loaded once a call was sent."""
+    from reef_client._redirects import raise_failure
+
+    raise_failure(error)
+
+
+def retry_after(value: str | None) -> float | None:
+    """The seconds from now that the ``Retry-After`` header ``value`` asks for, a number of seconds or a date, or None
+    for a value that is neither."""
+    if value is None:
+        return None
+    if re.fullmatch(r"[0-9]+(\.[0-9]+)?", value.strip()):
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+    from email.utils import mktime_tz, parsedate_tz  # with ``http.client``, at the first call
+
+    try:
+        date = parsedate_tz(value)
+        return None if date is None else max(0.0, mktime_tz(date) - time.time())
+    except (ValueError, OverflowError):  # a date that no calendar has
+        return None
+
+
 def open_answer(
     method: str,
     url: str,
     *,
     headers: Mapping[str, str],
-    body: Mapping[str, Any] | None = None,
+    body: Mapping[str, Any] | bytes | None = None,
     timeout_s: float,
 ) -> tuple[OpenAnswer, dict[str, str]]:
     """``send`` up to the head of the answer: the open answer, whose body the caller reads and which it closes,
@@ -135,7 +168,7 @@ def open_answer(
     data = None
     if body is not None:
         sent.setdefault("Content-Type", "application/json")
-        data = json.dumps(dict(body)).encode()
+        data = body if isinstance(body, bytes) else json.dumps(dict(body)).encode()
     # Imported at the first call: ``urllib.request`` brings in ``http.client``, ``email`` and ``ssl``, which more
     # than doubles the import of ``reef_client`` for a caller that sends nothing, such as a verifier.
     from urllib.error import HTTPError
@@ -149,6 +182,8 @@ def open_answer(
     except HTTPError as exc:
         try:
             text = exc.read().decode(errors="replace")
+        except Exception as error:
+            fail(error)
         finally:
             # The connection of a refusal that was read whole is kept as any other. A refusal that ``urllib``
             # made without a response has none.
@@ -161,7 +196,10 @@ def open_answer(
                 f"redirected to {location}, which the client does not follow for a {method} or to another "
                 "address: give the client the address that answers"
             )
-        raise ReefClientError(exc.code, text, exc.headers.get("Content-Type")) from exc
+        wait_s = retry_after(exc.headers.get("Retry-After"))
+        raise ReefClientError(exc.code, text, exc.headers.get("Content-Type"), wait_s) from exc
+    except Exception as error:
+        fail(error)
     return OpenAnswer(response), {name.lower(): value for name, value in response.headers.items()}
 
 
