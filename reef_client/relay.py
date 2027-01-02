@@ -319,14 +319,18 @@ class Relay:
         self.last_write = time.monotonic()
         self.between_events = False
         self.body_ended = threading.Event()
+        # Whether the client reads chunks (``send_head``).
+        self.takes_chunks = True
 
     def send_head(self, status: int, headers: Iterable[tuple[str, str]], *, length: int | None = None) -> None:
-        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one.
+        """Write the response head: ``status``, ``headers``, and the length of the body, or chunked without one (to
+        a client of HTTP/1.0, which reads no chunks, the body then ends with the connection).
 
         ``Server`` and ``Date`` are the upstream's when ``headers`` hold them, and this server's own otherwise: an
         answer has one of each. The answer to a HEAD has the head of the answer to a GET, and ``write`` then writes
         no byte of its body.
         """
+        self.takes_chunks = self.client.request_version != "HTTP/1.0"
         headers = list(headers)
         given = {name.lower() for name, _ in headers}
         self.client.log_request(status)
@@ -339,10 +343,12 @@ class Relay:
             self.client.send_header(name, value)
         if status < 200 or status in (204, 304):
             pass  # an answer that never has a body says nothing about one (RFC 9110, 8.6)
-        elif length is None:
+        elif length is not None:
+            self.client.send_header("Content-Length", str(length))
+        elif self.takes_chunks:
             self.client.send_header("Transfer-Encoding", "chunked")
         else:
-            self.client.send_header("Content-Length", str(length))
+            self.client.send_header("Connection", "close")  # which also sets ``close_connection``
         try:
             self.client.end_headers()
         except CLIENT_GONE:
@@ -413,7 +419,7 @@ class Relay:
         """Write ``data`` as one chunk of a chunked body. ``between_events`` says whether the stream stands between
         two events after it, when the caller knows: the heartbeat writes only there."""
         with self.writing:
-            if self.write(b"%X\r\n%b\r\n" % (len(data), data)):
+            if self.write(b"%X\r\n%b\r\n" % (len(data), data) if self.takes_chunks else data):
                 try:  # noqa: SIM105 - ``contextlib.suppress`` costs more than the rest of this for each event
                     self.client.wfile.flush()
                 except CLIENT_GONE:
@@ -426,7 +432,8 @@ class Relay:
         request."""
         with self.writing:
             self.body_ended.set()
-            self.write(LAST_CHUNK)
+            if self.takes_chunks:
+                self.write(LAST_CHUNK)
 
     def start_heartbeat(self) -> None:
         """Start the heartbeat of a stream whose head the client has, when the relay has a ``heartbeat_s``."""
