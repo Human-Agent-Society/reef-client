@@ -53,6 +53,9 @@ class _Upstream(BaseHTTPRequestHandler):
         elif self.path == "/v1/responses":
             payload = b"unsupported field"
             self.send_response(400)
+        elif self.path == "/v1/responses?good=true":
+            payload = json.dumps(RESPONSE).encode()
+            self.send_response(200)
         else:
             payload = json.dumps(COMPLETION).encode()
             self.send_response(200)
@@ -588,3 +591,30 @@ def test_buffered_message_streams_text_and_tool_input(proxy) -> None:
         {"type": "input_json_delta", "partial_json": json.dumps({"city": "Paris"})},
     ]
     assert fold_stream(events) == MESSAGE
+
+
+RESPONSE = {
+    "id": "resp_1",
+    "object": "response",
+    "status": "completed",
+    "output": [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "four", "annotations": []}],
+        }
+    ],
+}
+
+
+def test_a_buffered_response_streams_as_responses_events(proxy) -> None:
+    """Codex and the SDKs read nothing of the chat chunks that it was before."""
+    port, _ = proxy
+    status, body = call(port, "POST", "/v1/responses?good=true", b'{"stream":true}')
+    assert status == 200 and body.startswith(b"event: response.created\n")
+    events = list(stream_events([body]))
+    assert [e["delta"] for e in events if e["type"] == "response.output_text.delta"] == ["four"]
+    assert events[-1]["type"] == "response.completed"
+    assert fold_stream(events) == RESPONSE
