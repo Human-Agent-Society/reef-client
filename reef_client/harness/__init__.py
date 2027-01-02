@@ -31,7 +31,8 @@ step runs, and the change then waits for the next ``run`` or ``sync``. ``sync`` 
 installs the head; Reef merges the changes onto its head as each part's
 ``merge`` says. An install writes only the files that differ, so a head that is
 the files just sent writes none, and it writes none while an agent session runs
-on the install. ``--discard`` drops the changes instead. ``status`` shows where
+on the install. An install that is stopped at any point is not begun, or the next command completes it; a file that
+the person edits while it runs stays theirs, and the next sync sends it. ``--discard`` drops the changes instead. ``status`` shows where
 the install stands, and ``disconnect`` removes it and the agent command it added.
 
 The client knows no adapter: the head, in the client form, carries the files,
@@ -50,6 +51,7 @@ from reef_client.harness.layout import (
     NO_TOKEN_KEY,
     RUN_SYNC_TIMEOUT_S,
     SESSION_LOCK,
+    STAGED_DIRECTORY,
     SYNC_LOCK,
     SYNC_LOG,
     TOKEN_PLACEHOLDER,
@@ -102,6 +104,7 @@ __all__ = [
     "PROFILE_BLOCK",
     "RUN_SYNC_TIMEOUT_S",
     "SESSION_LOCK",
+    "STAGED_DIRECTORY",
     "SYNC_LOCK",
     "SYNC_LOG",
     "TOKEN_PLACEHOLDER",

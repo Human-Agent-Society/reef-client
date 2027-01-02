@@ -11,22 +11,24 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from reef_client.client import ReefClient, ReefClientError
 from reef_client.headers import SCENARIO
 from reef_client.harness.agent import find_agent
-from reef_client.harness.files import digest, file_pattern, held_back, synced_files
+from reef_client.harness.files import digest, digest_of_file, file_pattern, held_back, synced_files
 from reef_client.harness.layout import (
     INSTALL_FILE,
     NO_TOKEN_KEY,
     SESSION_LOCK,
+    STAGED_DIRECTORY,
     SYNC_LOCK,
     SYNC_LOG,
     TOKEN_PLACEHOLDER,
@@ -56,7 +58,9 @@ class HarnessInstall:
     install (``run``), the templates of the files that sync (``synced``),
     once ``connect`` found it, the agent's own executable (``agent``), and
     the artifact whose files the agent's ``register`` commands last recorded
-    (``registered``). The directory also holds ``SESSION_LOCK``, ``SYNC_LOCK`` and
+    (``registered``). ``started`` holds what the person's copy of a file started from where that is not the installed
+    artifact's text, and ``installing`` an install that is under way (``install``). Whoever writes the record holds
+    ``SYNC_LOCK`` and reads the record after it has the lock (``reload``). The directory also holds ``SESSION_LOCK``, ``SYNC_LOCK`` and
     ``SYNC_LOG``. ``client`` reaches the Reef the record names, and
     ``harness_client`` the harness routes.
     Purpose: ``connect`` makes one (``create``); the other commands read it
@@ -90,6 +94,12 @@ class HarnessInstall:
             ) from exc
         return cls(directory, record, timeout_s=timeout_s)
 
+    def reload(self) -> None:
+        """Read the record again: another command may have moved it while this one waited for ``SYNC_LOCK``."""
+        timeout_s = self.harness_client.timeout_s
+        now = HarnessInstall.open(self.directory, timeout_s=timeout_s)
+        self.record, self.client, self.harness_client = now.record, now.client, now.harness_client
+
     @classmethod
     def create(
         cls, directory: Path, reef_url: str, scenario: str, token: str | None, harness_url: str | None = None
@@ -117,22 +127,36 @@ class HarnessInstall:
         for one that the person removed, and remove it for everyone.
         """
         files = synced_files(self.directory, self.record["synced"])
-        pattern = file_pattern(self.record["synced"])
-        missing = [path for path in self.record["files"] if pattern.fullmatch(path) and path not in files]
+        missing = [path for path, start in self.starts().items() if start["digest"] is not None and path not in files]
         reasons = [reason for path in missing if (reason := held_back(self.directory, path)) is not None]
         if reasons:
             raise HarnessSyncError(f"nothing was sent, and your files stay as they are: {'; '.join(reasons)}")
         return files
 
+    def start(self, path: str) -> dict[str, Any]:
+        """What the person's copy of the harness file at ``path`` started from: its ``digest``, ``None`` for no file,
+        and the ``artifact_id`` of an artifact that holds it. It is the installed artifact's text, except for a file
+        whose edit an install left in place (``started``)."""
+        installed = {"digest": self.record["files"].get(path), "artifact_id": self.record.get("artifact_id")}
+        return (self.record.get("started") or {}).get(path, installed)
+
+    def starts(self) -> dict[str, dict[str, Any]]:
+        """``start`` of each harness file that the installed artifact holds or that started from another text."""
+        pattern = file_pattern(self.record["synced"])
+        paths = [*self.record["files"], *(self.record.get("started") or {})]
+        return {path: self.start(path) for path in paths if pattern.fullmatch(path)}
+
     def changed(self, files: Mapping[str, str] | None = None) -> list[str]:
-        """The harness files of the install that differ from the installed artifact: changed, added or removed.
+        """The harness files that the person changed, added or removed: those that differ from their ``start``.
 
         ``files`` is what ``synced`` read, for a caller that needs the files too; by default they are read here.
+        HarnessSyncError while an install waits for its end: until then the files are of two artifacts.
         """
-        pattern = file_pattern(self.record["synced"])
-        installed = {path: checksum for path, checksum in self.record["files"].items() if pattern.fullmatch(path)}
+        if self.record.get("installing"):
+            raise HarnessSyncError("an install stopped half way; the next sync completes it")
+        started = {path: start["digest"] for path, start in self.starts().items()}
         current = {path: digest(text) for path, text in (self.synced() if files is None else files).items()}
-        return sorted(path for path in installed.keys() | current.keys() if installed.get(path) != current.get(path))
+        return sorted(path for path in started.keys() | current.keys() if started.get(path) != current.get(path))
 
     # -- the routes ------------------------------------------------------------------------------------------------
 
@@ -214,58 +238,157 @@ class HarnessInstall:
                 )
         return steps[-1]
 
-    def differing(self, manifest: Mapping[str, Any]) -> list[str]:
-        """The paths that installing ``manifest`` writes or removes, sorted: each of its files that the install lacks
-        or holds with other text, and each file of the previous install that it lacks and that is still there.
+    def steps(self, manifest: Mapping[str, Any], *, keep: bool) -> tuple[list[dict[str, Any]], list[str]]:
+        """What installing ``manifest`` writes and removes, the removals first: each ``path`` with the ``digest`` that
+        it gets, ``None`` for a removal, and the digests of the texts that the step replaces (``replaces``), ``None``
+        for any text.
 
-        HarnessSyncError, before any file is read, when a path of ``manifest`` or of the previous install fails
-        ``target``.
+        A step on a harness file replaces the text that the person's copy started from and, without ``keep``, the
+        text that it has now. Any other text is an edit that came later, and the step leaves it. With ``keep``, the
+        paths that differ and hold an edit already come second. HarnessSyncError, before any file is read, when a path
+        fails ``target``.
         """
-        files = self.install_files(manifest)
-        targets = {path: self.target(path) for path in [*self.record["files"], *files]}
-        paths = [path for path in self.record["files"] if path not in files and targets[path].exists()]
-        for path, text in files.items():
-            target = targets[path]
-            if not target.is_file() or target.read_bytes() != text.encode("utf-8"):
-                paths.append(path)
-        return sorted(paths)
+        files = {path: digest(text) for path, text in self.install_files(manifest).items()}
+        paths = sorted({*self.record["files"], *(self.record.get("started") or {}), *files})
+        targets = {path: self.target(path) for path in paths}
+        pattern = file_pattern([*self.record["synced"], *manifest["synced"]])
+        removed = {path.casefold() for path in self.record["files"] if path not in files}
+        steps, edited = [], []
+        for path in paths:
+            goal, now = files.get(path), digest_of_file(targets[path])
+            # On a case-insensitive filesystem a removed path, such as CLAUDE.md, can be the file of a new path, such
+            # as claude.md, which then needs writing although its text is there now.
+            renamed = goal is not None and path not in self.record["files"] and path.casefold() in removed
+            if (now == goal and not renamed) or (goal is None and now == ""):
+                continue
+            replaces = None
+            if pattern.fullmatch(path):
+                replaces = [self.start(path)["digest"], *([] if keep else [now])]
+                # A directory may leave with a removal before this step, so that step decides when its turn comes.
+                if now not in replaces and now != "":
+                    edited.append(path)
+                    continue
+            steps.append({"path": path, "digest": goal, "replaces": replaces})
+        return sorted(steps, key=lambda step: step["digest"] is not None), edited
 
-    def install(self, manifest: Mapping[str, Any]) -> list[str]:
-        """Remove the paths that ``manifest`` drops, then write those that differ, and record it; those paths.
+    def differing(self, manifest: Mapping[str, Any], *, keep: bool = False) -> list[str]:
+        """The paths that ``install`` writes or removes, sorted."""
+        return sorted(step["path"] for step in self.steps(manifest, keep=keep)[0])
 
-        Installing the artifact that the files already are writes no file and only moves the record.
+    def install(self, manifest: Mapping[str, Any], *, keep: bool = False) -> list[str]:
+        """Remove the paths that ``manifest`` drops, write those that differ, and record it; those paths.
+
+        With ``keep`` a harness file that the person changed since its ``start`` stays, and so does the record of what
+        it started from, so the change is still theirs to send. An edit that comes while the install runs stays too.
+
+        An install that stops at any point leaves the files and the record before it, or a record that holds the rest
+        of the install: first every new text is written in ``STAGED_DIRECTORY``, then the record names the steps,
+        then each step moves one file into place or away (``finish_install``). Installing the artifact that the files
+        already are writes no file and only moves the record.
         """
+        self.finish_install()
         files = self.install_files(manifest)
-        removed = [path for path in self.differing(manifest) if path not in files]
+        steps, edited = self.steps(manifest, keep=keep)
+        following = {
+            "artifact_id": manifest["artifact_id"],
+            "files": {path: digest(text) for path, text in files.items()},
+            "run": manifest["run"],
+            "synced": manifest["synced"],
+            "started": {path: self.start(path) for path in edited},
+        }
         self.directory.mkdir(parents=True, exist_ok=True)
         self.directory.chmod(0o700)
-        for path in removed:
-            target = self.target(path)
-            target.unlink(missing_ok=True)
+        if not steps:
+            self.follow(following)
+            return []
+        staged = self.directory / STAGED_DIRECTORY
+        try:
+            staged.mkdir(mode=0o700)
+            for number, step in enumerate(steps):
+                if step["digest"] is not None:
+                    with (staged / str(number)).open("wb") as file:
+                        file.write(files[step["path"]].encode("utf-8"))
+                        file.flush()
+                        os.fsync(file.fileno())
+            self.record["installing"] = {"steps": steps, "record": following}
+            self.save()
+        except Exception:
+            # The record on the disk is the one before. An interrupt tells no such thing: it can come right after the
+            # record moved, which then needs these texts.
+            self.record.pop("installing", None)
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
+        return self.finish_install()
+
+    def finish_install(self) -> list[str]:
+        """Take the steps of the install that the record holds, those that a stop left, and record its artifact; the
+        paths that the steps wrote or removed. The caller holds ``SESSION_LOCK`` alone, or runs no agent."""
+        staged = self.directory / STAGED_DIRECTORY
+        installing = self.record.get("installing")
+        if installing is None:
+            if staged.is_dir():
+                shutil.rmtree(staged)
+            return []
+        done, following = [], installing["record"]
+        for number, step in enumerate(installing["steps"]):
+            if self.take_step(step, staged / str(number)):
+                done.append(step["path"])
+            else:
+                following["started"][step["path"]] = self.start(step["path"])
+        self.follow(following)
+        shutil.rmtree(staged, ignore_errors=True)
+        return sorted(done)
+
+    def follow(self, following: Mapping[str, Any]) -> None:
+        """Record the artifact that the files now are."""
+        for name in ("installing", "release_id"):
+            self.record.pop(name, None)
+        self.record.update(following)
+        self.save()
+
+    def take_step(self, step: Mapping[str, Any], staged: Path) -> bool:
+        """Move the new text at ``staged`` to its place, or the file that the step removes to ``staged``; whether the
+        path is now as the step makes it. False leaves an edit of the person.
+
+        One rename is the step and its mark: a written text is gone from ``staged``, and a removed file is there. So a
+        step that was taken before a stop is never taken again, over what the person did after it.
+        """
+        target = self.target(step["path"])
+        if step["digest"] is None:
+            if not staged.exists() and (now := digest_of_file(target)):
+                if step["replaces"] is not None and now not in step["replaces"]:
+                    return False
+                os.replace(target, staged)
             # A directory that this leaves empty goes too: its name can be a file of the manifest, or differ in case.
             for parent in target.parents:
                 if parent == self.directory:
                     break
                 try:
                     parent.rmdir()
+                except FileNotFoundError:
+                    continue
                 except OSError:
                     break
-        # Compare after the removals: on a case-insensitive filesystem a removed path, such as CLAUDE.md, can be the
-        # file of a path of the manifest, such as claude.md, which then needs writing again.
-        written = [path for path in self.differing(manifest) if path in files]
-        for path in written:
-            target = self.target(path)
+            return True
+        if not staged.exists():
+            return True
+        try:
+            if target.is_dir():
+                raise IsADirectoryError(f"{target} is no file")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(files[path].encode("utf-8"))
-        self.record.pop("release_id", None)
-        self.record.update(
-            artifact_id=manifest["artifact_id"],
-            files={path: digest(text) for path, text in files.items()},
-            run=manifest["run"],
-            synced=manifest["synced"],
-        )
-        self.save()
-        return sorted([*removed, *written])
+        except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+            # Something of the person's is in the way.
+            if step["replaces"] is None:
+                raise HarnessSyncError(f"cannot install {target}: {exc}; move it away, then sync") from exc
+            return False
+        with contextlib.suppress(FileNotFoundError):
+            staged.chmod(stat.S_IMODE(target.stat().st_mode))
+        # The last look at the file comes right before the rename: an edit made between the two is the one that an
+        # install can still write over.
+        if step["replaces"] is not None and digest_of_file(target) not in [*step["replaces"], step["digest"]]:
+            return False
+        os.replace(staged, target)
+        return True
 
     def save(self) -> None:
         """Write the record, readable by this user alone from its first byte: it holds the token. The record is
@@ -276,6 +399,8 @@ class HarnessInstall:
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as file:
                 file.write(json.dumps(self.record, indent=2) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
             os.replace(temporary, record)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -291,6 +416,18 @@ class HarnessInstall:
         if agent is None:
             raise HarnessSyncError(f"{self.record['run']['binary']} is not installed: connect again to install it")
         return agent
+
+    def replace(self, old: HarnessInstall) -> None:
+        """Take over the files of ``old``, the install that was in this directory: installing the head then removes
+        those that it lacks. Left there, they would count as files that the person added."""
+        started = {path: start["digest"] for path, start in old.starts().items()}
+        for path, checksum in {**old.record["files"], **started}.items():
+            # A path that ``target`` refuses is not taken over: connecting again resets such a record.
+            with contextlib.suppress(HarnessSyncError):
+                self.target(path)
+                if checksum is not None:
+                    self.record["files"][path] = checksum
+        self.record["synced"] = old.record["synced"]
 
     def register(self) -> None:
         """Run the agent's ``register`` commands on the installed artifact, once per artifact, so the agent loads
@@ -330,20 +467,42 @@ class HarnessInstall:
         ]
 
     def connect(self) -> dict[str, Any]:
-        """Create the scenario when it is new and install its head; the head's manifest."""
+        """Create the scenario when it is new and install its head; the head's manifest. HarnessSyncError while an
+        agent session runs on the install."""
         self.client.create_scenario(self.record["scenario"])
         manifest = self.head()
-        self.install(manifest)
+        self.target(INSTALL_FILE)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with self.alone("connect after it exits"):
+            self.install(manifest)
         return manifest
 
+    @contextlib.contextmanager
+    def alone(self, instead: str) -> Iterator[None]:
+        """Hold ``SESSION_LOCK`` alone for the block; HarnessSyncError, with what to do ``instead``, while an agent
+        session runs on the install."""
+        with locked(self.directory / SESSION_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as held:
+            if not held:
+                raise HarnessSyncError(f"an agent session runs on this install: {instead}")
+            yield
+
+    def begin(self) -> None:
+        """What a command does first once it holds ``SYNC_LOCK``: read the record, and complete an install that
+        stopped."""
+        self.reload()
+        if self.record.get("installing"):
+            with self.alone("an install that stopped half way completes at the next sync after it exits"):
+                self.finish_install()
+
     def sync(self, *, discard: bool = False) -> str:
-        """Send the changed files, then install the head; a report.
+        """Send the changed files, then install the head; a report. The caller holds ``SYNC_LOCK``.
 
         Reef merges the changes onto its head, so the head after the import holds them. HarnessSyncError when Reef
         refuses them; the changed files then stay as they are. A head that differs from the files waits for the next
         sync while an agent session runs on the install, so no file changes under the agent. ``discard`` sends
         nothing and installs the head over the changes; HarnessSyncError while a session runs.
         """
+        self.begin()
         previous = self.installed_id
         files = {} if discard else self.synced()
         changed = [] if discard else self.changed(files)
@@ -353,24 +512,37 @@ class HarnessInstall:
             if answer["changed"]:
                 onto = f", merged onto artifact {answer['parent_artifact_id']}" if answer["merged"] else ""
                 lines.append(f"sent {', '.join(changed)} as artifact {answer['artifact_id']}{onto}")
+            # Reef has these texts now: the head replaces them, and a text that comes after them is a new edit.
+            sent = {path: digest(files[path]) if path in files else None for path in changed}
+            self.record["started"] = {
+                **(self.record.get("started") or {}),
+                **{path: {**self.start(path), "digest": checksum} for path, checksum in sent.items()},
+            }
+            self.save()
         manifest = self.head()
-        if manifest["artifact_id"] == previous and not changed and not discard:
+        if manifest["artifact_id"] == previous and not changed and not discard and not self.record.get("started"):
             return f"artifact {previous} is installed and is the head"
         with locked(self.directory / SESSION_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as alone:
-            if not alone and self.differing(manifest):
+            if not alone and self.differing(manifest, keep=not discard):
                 if discard:
                     raise HarnessSyncError("an agent session runs on this install: discard after it exits")
                 lines.append(f"artifact {manifest['artifact_id']} installs at the next run: an agent session runs")
                 return "\n".join(lines)
-            written = self.install(manifest)
+            written = self.install(manifest, keep=not discard)
         # A head that is the files just sent writes none: the sent line says it all.
         if written or not lines:
             lines.append(f"installed artifact {manifest['artifact_id']} (was {previous})")
+        if kept := self.record.get("started"):
+            lines.append(f"kept your own {', '.join(kept)}, not sent yet")
         return "\n".join([*lines, *required(manifest)])
 
     def status(self) -> str:
         head = self.head()["artifact_id"]
-        changed = self.changed()
+        if self.record.get("installing"):
+            stands = "an install stopped half way: the next sync completes it"
+        else:
+            changed = self.changed()
+            stands = f"changed, not sent: {', '.join(changed)}" if changed else "no file changed since the install"
         harness_url = self.harness_url
         on = self.record["reef_url"] + ("" if harness_url == self.record["reef_url"] else f" (harness: {harness_url})")
         return "\n".join(
@@ -378,12 +550,15 @@ class HarnessInstall:
                 f"scenario {self.record['scenario']} on {on}: {self.record['run']['binary']}",
                 f"installed artifact {self.installed_id} at {self.directory}",
                 "the head" if head == self.installed_id else f"the head is artifact {head}: sync to install it",
-                f"changed, not sent: {', '.join(changed)}" if changed else "no file changed since the install",
+                stands,
             ]
         )
 
     def disconnect(self, *, discard: bool = False) -> str:
-        """Remove the install; HarnessSyncError while it holds changes not sent, unless ``discard``."""
+        """Remove the install; HarnessSyncError while it holds changes not sent, unless ``discard``. The caller holds
+        ``SYNC_LOCK``."""
+        if not discard:
+            self.begin()
         changed = [] if discard else self.changed()
         if changed:
             raise HarnessSyncError(f"not sent yet: {', '.join(changed)}. Sync them, or disconnect with --discard")
@@ -427,27 +602,28 @@ class HarnessInstall:
                 if report:
                     print(f"after the last session: {report}", file=sys.stderr)
                 self.try_sync()
+                # The agent's register commands change what its other sessions read too, so they wait for none to run.
+                with locked(self.directory / SESSION_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as alone:
+                    if alone:
+                        try:
+                            self.register()
+                        except HarnessSyncError as exc:
+                            print(f"{exc}; the agent starts without what those commands load", file=sys.stderr)
             else:
                 print(
                     f"the last session's changes are still on their way to Reef: this session starts on artifact "
                     f"{self.installed_id}",
                     file=sys.stderr,
                 )
-        command = self.record["run"]
-        agent = self.agent()
-        # The agent's register commands change what its other sessions read too, so they wait for none to run.
-        with locked(self.directory / SESSION_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as alone:
-            if alone:
-                try:
-                    self.register()
-                except HarnessSyncError as exc:
-                    print(f"{exc}; the agent starts without what those commands load", file=sys.stderr)
-        key = self.record.get("token") or NO_TOKEN_KEY
-        layer_env = {name: value.replace(TOKEN_PLACEHOLDER, key) for name, value in command["env"].items()}
         interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            argv = [agent, *command["args"], *agent_args]
             with locked(self.directory / SESSION_LOCK, fcntl.LOCK_SH):
+                # Nothing installs from here on, so these are the files and the command of one artifact.
+                self.reload()
+                command = self.record["run"]
+                key = self.record.get("token") or NO_TOKEN_KEY
+                layer_env = {name: value.replace(TOKEN_PLACEHOLDER, key) for name, value in command["env"].items()}
+                argv = [self.agent(), *command["args"], *agent_args]
                 status = run_passing_signals(argv, {**os.environ, **layer_env})
         finally:
             signal.signal(signal.SIGINT, interrupt)

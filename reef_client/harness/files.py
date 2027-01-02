@@ -19,6 +19,15 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def digest_of_file(path: Path) -> str | None:
+    """The digest of what the file at ``path`` holds; ``None`` when nothing is there, ``""`` for what is no regular
+    file, such as a directory."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "" if path.exists() else None
+    except FileNotFoundError:
+        return None
+
+
 def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
     """The harness files under ``directory``, by render path: each file whose relative path matches one of
     ``templates``, as ``file_pattern`` reads them.
@@ -91,6 +100,7 @@ def held_back(directory: Path, path: str) -> str | None:
 
 __all__ = [
     "digest",
+    "digest_of_file",
     "file_pattern",
     "held_back",
     "synced_files",
