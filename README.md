@@ -36,11 +36,15 @@ import package is the inner [`reef_client/`](reef_client) directory:
   a background process sends what the session changed in the layer, such as
   Claude Code's memory, so the terminal is back at once. While a training
   step runs, Reef refuses the send, and the change waits for the next `run`
-  or `sync`. A second `connect` installs the head anew, and refuses while the
-  install holds changes that no sync has sent. In a split deployment, give the harness service with
+  or `sync`. Each change is sent as made from the text that it started from, so
+  an edit that is taken back after it was sent is taken back in Reef too. A second `connect` installs the head anew, and refuses while the
+  install holds changes that no sync has sent. An install that is stopped is
+  either not begun or completed by the next command, and an edit made while it
+  runs stays. In a split deployment, give the harness service with
   `--harness-url` (or `REEF_HARNESS_URL`); `--reef` names control. The package
   has a module for each part: `layout` (where files live, the locks), `files`
-  (the harness files of an install), `agent` (find or install the agent),
+  (the harness files of an install), `merge` (an edit on a text that no artifact holds),
+  `agent` (find or install the agent),
   `shell` (the agent's command on `PATH`), `install` (`HarnessInstall`) and
   `cli` (the command).
 - [`recipe.py`](reef_client/recipe.py) is the helper of a recipe's scripts

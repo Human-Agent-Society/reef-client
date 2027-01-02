@@ -11,6 +11,8 @@ from pathlib import Path
 
 #: The record of an install, inside the install directory.
 INSTALL_FILE = ".reef-install.json"
+#: The texts of an install that is under way, and the files that it removed. It is there only until the install ends.
+STAGED_DIRECTORY = ".reef-staged"
 #: The key that Reef writes in the files and variables of a client install, which the client replaces with its token.
 TOKEN_PLACEHOLDER = "REEF_TOKEN_PLACEHOLDER"
 #: The key an install gets when the client has no token: some agents refuse to start without one.
@@ -79,6 +81,7 @@ __all__ = [
     "NO_TOKEN_KEY",
     "RUN_SYNC_TIMEOUT_S",
     "SESSION_LOCK",
+    "STAGED_DIRECTORY",
     "SYNC_LOCK",
     "SYNC_LOG",
     "TOKEN_PLACEHOLDER",

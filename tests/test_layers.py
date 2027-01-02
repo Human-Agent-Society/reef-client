@@ -43,11 +43,21 @@ ALLOWED = {
         "harness.files",
         "harness.install",
         "harness.layout",
+        "harness.merge",
         "harness.shell",
     },
     "harness.agent": {"harness.layout"},
     "harness.shell": {"harness.layout"},
-    "harness.install": {"client", "headers", "harness.agent", "harness.files", "harness.layout", "harness.shell"},
+    "harness.merge": set(),
+    "harness.install": {
+        "client",
+        "headers",
+        "harness.agent",
+        "harness.files",
+        "harness.layout",
+        "harness.merge",
+        "harness.shell",
+    },
     "harness.cli": {"client", "harness.agent", "harness.install", "harness.layout", "harness.shell"},
 }
 

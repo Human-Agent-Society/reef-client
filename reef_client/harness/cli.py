@@ -82,13 +82,26 @@ def connect(scenario: str | None, reef_url: str | None, directory: Path | None, 
         rows = ReefClient(reef_url, token=token).scenarios()
     scenario = scenario or choose_harness(rows)
     directory = directory or installs_root() / scenario
-    # A new install writes the head over the files. What a session changed and no sync has sent would be lost.
-    if (directory / INSTALL_FILE).is_file() and (unsent := HarnessInstall.open(directory).changed()):
-        raise HarnessSyncError(
-            f"the install at {directory} holds changes that Reef does not have: {', '.join(unsent)}. Send them with "
-            "reef-client harness sync, or drop them with reef-client harness sync --discard, then connect again"
-        )
     install = HarnessInstall.create(directory, reef_url, scenario, token, harness_url)
+    directory.mkdir(parents=True, exist_ok=True)
+    with locked(directory / SYNC_LOCK, fcntl.LOCK_EX):
+        return set_up(install)
+
+
+def set_up(install: HarnessInstall) -> str:
+    """``connect`` for the new ``install``, whose ``SYNC_LOCK`` the caller holds."""
+    directory, scenario = install.directory, install.record["scenario"]
+    if (directory / INSTALL_FILE).is_file():
+        old = HarnessInstall.open(directory)
+        old.begin()
+        # A new install writes the head over the files. What a session changed and no sync has sent would be lost.
+        if unsent := old.unsent():
+            raise HarnessSyncError(
+                f"the install at {directory} holds changes that Reef does not have: {', '.join(unsent)}. Send them "
+                "with reef-client harness sync, or drop them with reef-client harness sync --discard, then connect "
+                "again"
+            )
+        install.replace(old)
     manifest = install.connect()
     binary, pinned = manifest["run"]["binary"], manifest["run"].get("install")
     agent = find_agent(binary) or installed_agent(binary, pinned)
@@ -104,7 +117,11 @@ def connect(scenario: str | None, reef_url: str | None, directory: Path | None, 
     before = command_scenario(commands_root() / binary)
     lines = required(manifest)
     if before not in (None, scenario) and (installs_root() / before / INSTALL_FILE).is_file():
-        lines.extend(HarnessInstall.open(installs_root() / before).unregister())
+        left = HarnessInstall.open(installs_root() / before)
+        if left.directory.resolve() != directory.resolve():
+            with locked(left.directory / SYNC_LOCK, fcntl.LOCK_EX):
+                left.reload()
+                lines.extend(left.unregister())
     install.register()
     previous, profile = route_through_reef(binary, scenario, install.directory)
     if previous not in (None, scenario):
@@ -165,7 +182,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif arguments.command == "status":
             print(install.status())
         else:
-            print(install.disconnect(discard=arguments.discard))
+            with locked(directory / SYNC_LOCK, fcntl.LOCK_EX):
+                print(install.disconnect(discard=arguments.discard))
     except HarnessSyncError as exc:
         raise SystemExit(f"reef-client harness: {exc}") from exc
     except KeyboardInterrupt:

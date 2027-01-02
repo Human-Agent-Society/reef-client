@@ -3,6 +3,7 @@ means, and how connect installs the agent and routes its command through Reef.""
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from reef_client.client import ReefClientError
 from reef_client.harness import (
     SESSION_LOCK,
     TOKEN_PLACEHOLDER,
@@ -33,6 +35,7 @@ from reef_client.harness import (
     split_command,
     unroute,
 )
+from reef_client.harness.merge import MergeConflictError, merge_lines, merge_texts
 
 SYNCED = ["claude/CLAUDE.md", "claude/skills/{name}/SKILL.md", "claude/memory/{name}.md"]
 
@@ -669,3 +672,509 @@ def test_a_run_starts_the_agent_when_reef_does_not_answer(running, monkeypatch, 
     assert HarnessInstall.open(install.directory, timeout_s=1.0).run([]) == 0
     assert seen.read_text() == "--settings x key=k-secret\n"
     assert "kept your files on artifact r1: Reef did not answer" in capfd.readouterr().err
+
+
+def not_utf8(path: Path, _elsewhere: Path) -> None:
+    path.write_bytes("caf\u00e9 first\n".encode("latin-1"))
+
+
+def a_link(path: Path, elsewhere: Path) -> None:
+    path.replace(elsewhere / "mine.md")
+    path.symlink_to(elsewhere / "mine.md")
+
+
+def a_link_to_nothing(path: Path, elsewhere: Path) -> None:
+    path.unlink()
+    path.symlink_to(elsewhere / "missing.md")
+
+
+def below_a_link(path: Path, elsewhere: Path) -> None:
+    path.parent.replace(elsewhere / "fix")
+    path.parent.symlink_to(elsewhere / "fix", target_is_directory=True)
+
+
+def a_directory(path: Path, _elsewhere: Path) -> None:
+    path.unlink()
+    path.mkdir()
+
+
+def unreadable(path: Path, _elsewhere: Path) -> None:
+    path.chmod(0)
+
+
+@pytest.mark.parametrize("change", [not_utf8, a_link, a_link_to_nothing, below_a_link, a_directory, unreadable])
+def test_a_file_that_cannot_be_sent_is_never_sent_as_removed(
+    tmp_path: Path, split_reef, monkeypatch, capsys, change
+) -> None:
+    """Reef takes a file that a sync leaves out for one that the person removed: it removed the file for everyone, and
+    the install of that head then deleted the person's own copy."""
+    if change is unreadable and os.geteuid() == 0:
+        read_bytes = Path.read_bytes
+
+        def refused(self: Path) -> bytes:
+            if self.stat().st_mode & 0o400 == 0:
+                raise PermissionError(13, "Permission denied", str(self))
+            return read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", refused)
+    control, harness = split_reef
+    skill = "claude/skills/fix/SKILL.md"
+    head = {**HEAD, "files": {**HEAD["files"], skill: "skill\n"}}
+    harness.answers["GET", "/reef/harness"] = head
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    (install.directory / "claude" / "CLAUDE.md").write_text("An edit beside it.\n")
+    (tmp_path / "elsewhere").mkdir()
+    change(install.directory / skill, tmp_path / "elsewhere")
+    with pytest.raises((HarnessSyncError, PermissionError), match="SKILL.md|skills/fix is a link"):
+        install.sync()
+    install.try_sync()
+    assert "kept your files on artifact r1" in capsys.readouterr().err
+    assert ("POST", "/reef/harness/import") not in harness.requests
+    assert os.path.lexists(install.directory / skill)
+    # What is no file of Reef's is the person's own, and holds up nothing.
+    with pytest.raises((HarnessSyncError, PermissionError)):
+        install.disconnect()
+    assert install.disconnect(discard=True).startswith("removed the install")
+
+
+def test_a_file_that_the_person_removed_is_still_sent_as_removed(tmp_path: Path, split_reef) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    (install.directory / "claude" / "memory").mkdir()
+    (install.directory / "claude" / "memory" / "own.md").write_bytes(b"\xff")
+    assert install.changed() == []
+    (install.directory / "claude" / "CLAUDE.md").unlink()
+    assert install.synced() == {} and install.changed() == ["claude/CLAUDE.md"]
+
+
+@pytest.mark.parametrize("text", ["one\r\ntwo\r\n", "one\rtwo", "one\r\ntwo\nthree\r", "\ufeffone\n"])
+def test_line_ends_are_installed_and_sent_as_they_are(tmp_path: Path, monkeypatch, text: str) -> None:
+    """A read that made every line end a newline counted an installed file as changed by the person, and a sync then
+    sent the newlines as the person's edit."""
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    head = {"artifact_id": "r1", "files": {"claude/CLAUDE.md": text}, "run": {}, "synced": SYNCED}
+    install.install(head)
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    assert rules.read_bytes() == text.encode("utf-8")
+    assert install.synced() == head["files"] and install.changed() == [] and install.install(head) == []
+    # The same lines with other line ends are another text, which the head replaces.
+    rules.write_bytes(text.replace("\r", "\n").encode("utf-8") + b"\n")
+    assert install.changed() == ["claude/CLAUDE.md"] and install.install(head) == ["claude/CLAUDE.md"]
+
+
+class Stopped(BaseException):
+    """The process ends here, as a kill or a power cut ends it: no handler runs on."""
+
+
+def stop_at(monkeypatch, count: int) -> list[str]:
+    """Stop at the ``count``-th call that changes the disk; the names of the calls that were made."""
+    made: list[str] = []
+    calls = [(os, "replace"), (os, "fsync"), (os, "unlink"), (os, "mkdir"), (os, "rmdir"), (os, "chmod")]
+    for module, name in calls:
+        real = getattr(module, name)
+
+        def call(*args, real=real, name=name, **kwargs):
+            made.append(name)
+            if len(made) >= count:
+                raise Stopped(name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, call)
+    return made
+
+
+def files_of(directory: Path) -> dict[str, str]:
+    """What is under ``directory``, without the client's own files."""
+    return {
+        path.relative_to(directory).as_posix(): path.read_text()
+        for path in directory.rglob("*")
+        if path.is_file() and not path.relative_to(directory).parts[0].startswith(".reef-")
+    }
+
+
+RELEASES = [
+    {
+        "artifact_id": "r1",
+        "files": {
+            "claude/CLAUDE.md": "one\n",
+            "claude/memory/a.md": "a\n",
+            "claude/skills/fix/SKILL.md": "fix\n",
+            "claude/swap": "a file\n",
+            "claude/settings.json": "{}\n",
+        },
+        "run": {"binary": "claude"},
+        "synced": SYNCED,
+    },
+    {
+        "artifact_id": "r2",
+        "files": {
+            "claude/CLAUDE.md": "two\n",
+            "claude/memory/a.md": "a, longer\n",
+            "claude/skills/new/SKILL.md": "new\n",
+            "claude/swap/inside": "a directory\n",
+            "claude/settings.json": '{"a": 1}\n',
+        },
+        "run": {"binary": "claude"},
+        "synced": SYNCED,
+    },
+]
+
+
+def install_that_stops(directory: Path, monkeypatch, count: int) -> bool:
+    """An install of the second release over the first that stops at the ``count``-th change of the disk; whether it
+    stopped."""
+    install = HarnessInstall.create(directory, "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+    with monkeypatch.context() as patch:
+        made = stop_at(patch, count)
+        with contextlib.suppress(Stopped):
+            install.install(RELEASES[1])
+    return len(made) >= count
+
+
+def test_an_install_that_stops_anywhere_is_the_old_one_or_is_completed(tmp_path: Path, monkeypatch) -> None:
+    """A stop used to leave files of the new artifact under the record of the old one: they counted as the person's
+    edits, and the next sync sent them."""
+    states = set()
+    count = 1
+    while install_that_stops(directory := tmp_path / str(count), monkeypatch, count):
+        install = HarnessInstall.open(directory)
+        if install.record.get("installing"):
+            states.add("half way")
+            with pytest.raises(HarnessSyncError, match="stopped half way"):
+                install.changed()
+            install.finish_install()
+        else:
+            states.add(install.record["artifact_id"])
+        release = RELEASES[0] if install.record["artifact_id"] == "r1" else RELEASES[1]
+        assert install.changed() == [] and files_of(directory) == release["files"], count
+        install.install(RELEASES[1])
+        assert files_of(directory) == RELEASES[1]["files"]
+        assert not (directory / ".reef-staged").exists()
+        count += 1
+    assert states == {"r1", "half way", "r2"}
+
+
+@pytest.mark.parametrize("edit", ["mine\n", "one\n", "two\nmine\n", None])
+def test_what_the_person_does_after_a_stop_is_their_edit(tmp_path: Path, monkeypatch, edit: str | None) -> None:
+    """Whether the stopped install had written the file already decides what the person's edit started from."""
+    count = 1
+    while install_that_stops(directory := tmp_path / str(count), monkeypatch, count):
+        install = HarnessInstall.open(directory)
+        rules = directory / "claude" / "CLAUDE.md"
+        before = rules.read_text()
+        if edit is None:
+            rules.unlink()
+        else:
+            rules.write_text(edit)
+        install.finish_install()
+        install.install(RELEASES[1], keep=True)
+        now = rules.read_text() if rules.exists() else None
+        if edit == before:
+            assert now == "two\n" and install.changed() == []
+        else:
+            assert now == edit and install.changed() == ([] if edit == "two\n" else ["claude/CLAUDE.md"]), count
+            assert install.start("claude/CLAUDE.md")["artifact_id"] == ("r1" if before == "one\n" else "r2")
+        count += 1
+
+
+def test_a_full_disk_leaves_the_install_as_it_was(tmp_path: Path, monkeypatch) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+
+    def full(_descriptor: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", full)
+        with pytest.raises(OSError, match="No space left"):
+            install.install(RELEASES[1])
+    install = HarnessInstall.open(tmp_path / "s")
+    assert install.record["artifact_id"] == "r1" and install.changed() == []
+    assert files_of(tmp_path / "s") == RELEASES[0]["files"] and not (tmp_path / "s" / ".reef-staged").exists()
+
+
+def test_an_interrupt_right_after_the_record_moved_leaves_the_texts_that_it_needs(tmp_path: Path, monkeypatch) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+    save = HarnessInstall.save
+
+    def save_then_stop(self: HarnessInstall) -> None:
+        save(self)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(HarnessInstall, "save", save_then_stop)
+        install.install(RELEASES[1])
+    install = HarnessInstall.open(tmp_path / "s")
+    install.finish_install()
+    assert install.changed() == [] and files_of(tmp_path / "s") == RELEASES[1]["files"]
+
+
+def test_an_edit_made_while_an_install_runs_stays_and_is_sent_later(tmp_path: Path, monkeypatch) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    monkeypatch.setattr(install, "head", lambda: RELEASES[1])
+    save = HarnessInstall.save
+
+    def save_then_edit(self: HarnessInstall) -> None:
+        save(self)
+        if self.record.get("installing"):
+            rules.write_text("one\nmine\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HarnessInstall, "save", save_then_edit)
+        assert "kept your own claude/CLAUDE.md, not sent yet" in install.sync()
+    assert rules.read_text() == "one\nmine\n" and install.record["artifact_id"] == "r2"
+    install = HarnessInstall.open(tmp_path / "s")
+    assert install.changed() == ["claude/CLAUDE.md"] and install.start("claude/CLAUDE.md")["artifact_id"] == "r1"
+
+
+def test_an_install_replaces_a_read_only_file_and_keeps_its_mode(tmp_path: Path) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    rules.chmod(0o444)
+    install.install(RELEASES[1])
+    assert rules.read_text() == "two\n" and rules.stat().st_mode & 0o777 == 0o444
+
+
+def test_a_file_of_the_person_in_the_way_stays(tmp_path: Path, monkeypatch) -> None:
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    install.install(RELEASES[0])
+    monkeypatch.setattr(install, "head", lambda: RELEASES[1])
+    skill = tmp_path / "s" / "claude" / "skills" / "new"
+    skill.write_bytes(b"\xff a file where the head has a directory")
+    assert "kept your own claude/skills/new/SKILL.md" in install.sync()
+    assert skill.read_bytes().startswith(b"\xff") and install.changed() == []
+    # The head's file comes as soon as there is room for it.
+    skill.unlink()
+    install.sync()
+    assert (skill / "SKILL.md").read_text() == "new\n" and not install.record["started"]
+
+
+def test_a_sync_reads_the_record_that_the_sync_before_it_left(tmp_path: Path, monkeypatch) -> None:
+    """Two syncs wait for one lock. The second had read the record before the first moved it, and sent the files of
+    the artifact that the first installed as the person's."""
+    first = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    first.install(RELEASES[0])
+    second = HarnessInstall.open(tmp_path / "s")
+    sent: list[dict[str, str]] = []
+    for install in (first, second):
+        monkeypatch.setattr(install, "head", lambda: RELEASES[1])
+        monkeypatch.setattr(install, "import_files", lambda files: sent.append(files))
+    first.sync()
+    assert second.sync() == "artifact r2 is installed and is the head" and sent == []
+
+
+def test_a_second_connect_removes_the_files_that_the_head_dropped(tmp_path: Path, monkeypatch, split_reef) -> None:
+    """They stayed, and the record of the new install did not know them, so the next sync sent them as files that the
+    person had added."""
+    control, harness = split_reef
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    monkeypatch.delenv("REEF_TOKEN", raising=False)
+    monkeypatch.delenv("REEF_HARNESS_URL", raising=False)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "claude").write_text("#!/bin/sh\n")
+    (tmp_path / "bin" / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    directory = tmp_path / "s"
+    arguments = ["connect", "s", "--reef", control.url, "--harness-url", harness.url, "--dir", str(directory)]
+    for release in RELEASES:
+        harness.answers["GET", "/reef/harness"] = release
+        main(arguments)
+        assert files_of(directory) == release["files"] and HarnessInstall.open(directory).changed() == []
+    with locked(directory / SESSION_LOCK, fcntl.LOCK_SH), pytest.raises(SystemExit, match="connect after it exits"):
+        main(arguments)
+
+
+class MemoryReef:
+    """The artifacts of one harness, and the merge of an import as Reef does it: by lines for a Markdown file, whole for
+    another. ``broken`` raises after an import, as when its answer is lost."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        self.artifacts = [(files, None)]
+        self.broken: BaseException | None = None
+        self.posts = 0
+
+    def release(self, **changes: str | None) -> None:
+        names = {"rules": "claude/CLAUDE.md", "fix": "claude/skills/fix/SKILL.md", "note": "claude/memory/note.md"}
+        files = {**self.artifacts[-1][0], **{names[name]: text for name, text in changes.items()}}
+        self.commit({path: text for path, text in files.items() if text is not None})
+
+    def commit(self, files: dict[str, str]) -> None:
+        self.artifacts.append((files, f"r{len(self.artifacts) - 1}"))
+
+    def manifest(self, artifact_id: str | None = None) -> dict:
+        number = len(self.artifacts) - 1 if artifact_id is None else int(artifact_id[1:])
+        files, parent = self.artifacts[number]
+        return {
+            "artifact_id": f"r{number}",
+            "parent_artifact_id": parent,
+            "files": files,
+            "run": {"binary": "claude"},
+            "synced": SYNCED,
+        }
+
+    def post(self, files: dict[str, str], artifact_id: str) -> dict:
+        self.posts += 1
+        base, parent = self.manifest(artifact_id)["files"], self.manifest()
+        merged = {}
+        for path in sorted({*base, *parent["files"], *files}):
+            try:
+                text = merge_texts(base.get(path), parent["files"].get(path), files.get(path))
+            except MergeConflictError:
+                raise HarnessSyncError(f"both changed {path}") from None
+            if text is not None:
+                merged[path] = text
+        changed = merged != parent["files"]
+        if changed:
+            self.commit(merged)
+        if self.broken is not None:
+            raise self.broken
+        return {
+            "changed": changed,
+            "merged": artifact_id != parent["artifact_id"],
+            "parent_artifact_id": parent["artifact_id"],
+            "artifact_id": self.manifest()["artifact_id"],
+        }
+
+    def open(self, directory: Path, monkeypatch) -> HarnessInstall:
+        install = HarnessInstall.open(directory)
+        monkeypatch.setattr(install, "manifest", self.manifest)
+        monkeypatch.setattr(
+            install, "import_files", lambda files, base=None: self.post(files, base or install.record["artifact_id"])
+        )
+        return install
+
+    @property
+    def head(self) -> dict[str, str]:
+        return self.artifacts[-1][0]
+
+
+@pytest.fixture
+def memory_reef(tmp_path: Path) -> MemoryReef:
+    reef = MemoryReef({"claude/CLAUDE.md": "one\ntwo\n", "claude/skills/fix/SKILL.md": "fix\n"})
+    HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None).install(reef.manifest())
+    return reef
+
+
+@pytest.mark.parametrize(
+    "release", [{}, {"note": "a note\n"}, {"rules": "zero\none\ntwo\n"}, {"rules": "one\ntwo\nR\n"}]
+)
+def test_an_edit_that_is_taken_back_after_it_was_sent_leaves_the_head(
+    tmp_path: Path, monkeypatch, memory_reef, release: dict[str, str]
+) -> None:
+    """A session keeps the install on its artifact while a sync sends. Against that artifact a taken back edit looked
+    like no edit, and the next install brought the line back to the person."""
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(**release)
+    released = memory_reef.head
+    with locked(tmp_path / "s" / SESSION_LOCK, fcntl.LOCK_SH):
+        rules.write_text("one\ntwo\nmine\n")
+        (tmp_path / "s" / "claude" / "skills" / "fix" / "SKILL.md").unlink()
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        assert "mine\n" in memory_reef.head["claude/CLAUDE.md"] and len(memory_reef.head) == len(released) - 1
+        posts = memory_reef.posts
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        assert memory_reef.posts == posts
+        rules.write_text("one\ntwo\n")
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert memory_reef.head["claude/CLAUDE.md"] == released["claude/CLAUDE.md"]
+    memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert files_of(tmp_path / "s") == memory_reef.head and "claude/skills/fix/SKILL.md" not in memory_reef.head
+
+
+@pytest.mark.parametrize("lands", [True, False])
+@pytest.mark.parametrize("keeps", [True, False])
+@pytest.mark.parametrize("release", [{}, {"rules": "one\ntwo\nR\n"}])
+def test_a_send_without_an_answer_is_settled_before_the_next(
+    tmp_path: Path, monkeypatch, memory_reef, lands: bool, keeps: bool, release: dict[str, str]
+) -> None:
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(**release)
+    released = memory_reef.head["claude/CLAUDE.md"]
+    rules.write_text("one\ntwo\nmine\n")
+    install = memory_reef.open(tmp_path / "s", monkeypatch)
+    if lands:
+        memory_reef.broken = TimeoutError("no answer")
+    else:
+        monkeypatch.setattr(install, "import_files", lambda files: (_ for _ in ()).throw(TimeoutError("no answer")))
+    with pytest.raises(TimeoutError):
+        install.sync()
+    memory_reef.broken = None
+    with pytest.raises(HarnessSyncError, match="not sent yet: claude/CLAUDE.md"):
+        memory_reef.open(tmp_path / "s", monkeypatch).disconnect()
+    memory_reef.release(note="a later release\n")
+    posts = memory_reef.posts
+    if not keeps:
+        rules.write_text("one\ntwo\n")
+    memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    # What landed is not sent again, and what the person took back before it landed is never sent.
+    assert memory_reef.posts - posts == (lands != keeps)
+    assert memory_reef.head["claude/CLAUDE.md"] == released + ("mine\n" if keeps else "")
+    assert rules.read_text() == memory_reef.head["claude/CLAUDE.md"]
+
+
+def test_a_refused_send_is_not_kept_as_sent(tmp_path: Path, monkeypatch, memory_reef) -> None:
+    (tmp_path / "s" / "claude" / "CLAUDE.md").write_text("mine\n")
+    for refusal in (HarnessSyncError("a step runs"), ReefClientError(403, "no")):
+        install = memory_reef.open(tmp_path / "s", monkeypatch)
+        monkeypatch.setattr(install, "import_files", lambda files, refusal=refusal: (_ for _ in ()).throw(refusal))
+        with pytest.raises(type(refusal)):
+            install.sync()
+        install = HarnessInstall.open(tmp_path / "s")
+        assert "sending" not in install.record and install.unsent() == ["claude/CLAUDE.md"]
+
+
+def test_lines_that_both_changed_since_a_send_are_refused_and_stay(tmp_path: Path, monkeypatch, memory_reef) -> None:
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(rules="zero\none\ntwo\n")
+    with locked(tmp_path / "s" / SESSION_LOCK, fcntl.LOCK_SH):
+        rules.write_text("one\ntwo\nmine\n")
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        memory_reef.release(rules="zero\none\ntwo\ntheirs\n")
+        rules.write_text("one\ntwo\nmine, again\n")
+        with pytest.raises(HarnessSyncError, match="you both changed claude/CLAUDE.md"):
+            memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert rules.read_text() == "one\ntwo\nmine, again\n"
+
+
+@pytest.mark.parametrize(
+    ("theirs", "mine", "merged"),
+    [
+        ("0\na\nb\nc\n", "a\nb\nc\nd\n", "0\na\nb\nc\nd\n"),
+        ("a\nB\nc\n", "a\nB\nc\nd\n", "a\nB\nc\nd\n"),
+        ("a\nb\nc\nt\n", "a\nb\nc\nm\n", "a\nb\nc\nt\nm\n"),
+        ("b\nc\n", "a\nb\n", "b\n"),
+        ("a\nT\nc\n", "a\nM\nc\n", None),
+        ("a\nc\n", "a\nM\nc\n", None),
+    ],
+)
+def test_a_merge_keeps_what_each_side_changed(theirs: str, mine: str, merged: str | None) -> None:
+    if merged is None:
+        with pytest.raises(MergeConflictError):
+            merge_lines("a\nb\nc\n", theirs, mine)
+    else:
+        assert merge_lines("a\nb\nc\n", theirs, mine) == merged
+
+
+def test_a_send_from_another_artifact_names_it_and_reads_its_files(tmp_path: Path, split_reef, monkeypatch) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    posted: list[dict] = []
+    monkeypatch.setattr(install.harness_client, "post", lambda path, scenario, body: (posted.append(body) or {}, None))
+    install.import_files({"claude/CLAUDE.md": "x\n"}, "r7")
+    install.import_files({"claude/CLAUDE.md": "x\n"})
+    assert [body["base_artifact_id"] for body in posted] == ["r7", "r1"]
+    asked: list[str] = []
+    monkeypatch.setattr(install.harness_client, "get", lambda path, extra_headers: asked.append(path) or HEAD)
+    install.manifest("r7")
+    install.head()
+    assert "artifact_id=r7" in asked[0] and "artifact_id" not in asked[1]
