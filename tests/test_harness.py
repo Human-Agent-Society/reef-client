@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from reef_client.client import ReefClientError
 from reef_client.harness import (
     SESSION_LOCK,
     TOKEN_PLACEHOLDER,
@@ -34,6 +35,7 @@ from reef_client.harness import (
     split_command,
     unroute,
 )
+from reef_client.harness.merge import MergeConflictError, merge_lines, merge_texts
 
 SYNCED = ["claude/CLAUDE.md", "claude/skills/{name}/SKILL.md", "claude/memory/{name}.md"]
 
@@ -989,3 +991,190 @@ def test_a_second_connect_removes_the_files_that_the_head_dropped(tmp_path: Path
         assert files_of(directory) == release["files"] and HarnessInstall.open(directory).changed() == []
     with locked(directory / SESSION_LOCK, fcntl.LOCK_SH), pytest.raises(SystemExit, match="connect after it exits"):
         main(arguments)
+
+
+class MemoryReef:
+    """The artifacts of one harness, and the merge of an import as Reef does it: by lines for a Markdown file, whole for
+    another. ``broken`` raises after an import, as when its answer is lost."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        self.artifacts = [(files, None)]
+        self.broken: BaseException | None = None
+        self.posts = 0
+
+    def release(self, **changes: str | None) -> None:
+        names = {"rules": "claude/CLAUDE.md", "fix": "claude/skills/fix/SKILL.md", "note": "claude/memory/note.md"}
+        files = {**self.artifacts[-1][0], **{names[name]: text for name, text in changes.items()}}
+        self.commit({path: text for path, text in files.items() if text is not None})
+
+    def commit(self, files: dict[str, str]) -> None:
+        self.artifacts.append((files, f"r{len(self.artifacts) - 1}"))
+
+    def manifest(self, artifact_id: str | None = None) -> dict:
+        number = len(self.artifacts) - 1 if artifact_id is None else int(artifact_id[1:])
+        files, parent = self.artifacts[number]
+        return {
+            "artifact_id": f"r{number}",
+            "parent_artifact_id": parent,
+            "files": files,
+            "run": {"binary": "claude"},
+            "synced": SYNCED,
+        }
+
+    def post(self, files: dict[str, str], artifact_id: str) -> dict:
+        self.posts += 1
+        base, parent = self.manifest(artifact_id)["files"], self.manifest()
+        merged = {}
+        for path in sorted({*base, *parent["files"], *files}):
+            try:
+                text = merge_texts(base.get(path), parent["files"].get(path), files.get(path))
+            except MergeConflictError:
+                raise HarnessSyncError(f"both changed {path}") from None
+            if text is not None:
+                merged[path] = text
+        changed = merged != parent["files"]
+        if changed:
+            self.commit(merged)
+        if self.broken is not None:
+            raise self.broken
+        return {
+            "changed": changed,
+            "merged": artifact_id != parent["artifact_id"],
+            "parent_artifact_id": parent["artifact_id"],
+            "artifact_id": self.manifest()["artifact_id"],
+        }
+
+    def open(self, directory: Path, monkeypatch) -> HarnessInstall:
+        install = HarnessInstall.open(directory)
+        monkeypatch.setattr(install, "manifest", self.manifest)
+        monkeypatch.setattr(
+            install, "import_files", lambda files, base=None: self.post(files, base or install.record["artifact_id"])
+        )
+        return install
+
+    @property
+    def head(self) -> dict[str, str]:
+        return self.artifacts[-1][0]
+
+
+@pytest.fixture
+def memory_reef(tmp_path: Path) -> MemoryReef:
+    reef = MemoryReef({"claude/CLAUDE.md": "one\ntwo\n", "claude/skills/fix/SKILL.md": "fix\n"})
+    HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None).install(reef.manifest())
+    return reef
+
+
+@pytest.mark.parametrize(
+    "release", [{}, {"note": "a note\n"}, {"rules": "zero\none\ntwo\n"}, {"rules": "one\ntwo\nR\n"}]
+)
+def test_an_edit_that_is_taken_back_after_it_was_sent_leaves_the_head(
+    tmp_path: Path, monkeypatch, memory_reef, release: dict[str, str]
+) -> None:
+    """A session keeps the install on its artifact while a sync sends. Against that artifact a taken back edit looked
+    like no edit, and the next install brought the line back to the person."""
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(**release)
+    released = memory_reef.head
+    with locked(tmp_path / "s" / SESSION_LOCK, fcntl.LOCK_SH):
+        rules.write_text("one\ntwo\nmine\n")
+        (tmp_path / "s" / "claude" / "skills" / "fix" / "SKILL.md").unlink()
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        assert "mine\n" in memory_reef.head["claude/CLAUDE.md"] and len(memory_reef.head) == len(released) - 1
+        posts = memory_reef.posts
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        assert memory_reef.posts == posts
+        rules.write_text("one\ntwo\n")
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert memory_reef.head["claude/CLAUDE.md"] == released["claude/CLAUDE.md"]
+    memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert files_of(tmp_path / "s") == memory_reef.head and "claude/skills/fix/SKILL.md" not in memory_reef.head
+
+
+@pytest.mark.parametrize("lands", [True, False])
+@pytest.mark.parametrize("keeps", [True, False])
+@pytest.mark.parametrize("release", [{}, {"rules": "one\ntwo\nR\n"}])
+def test_a_send_without_an_answer_is_settled_before_the_next(
+    tmp_path: Path, monkeypatch, memory_reef, lands: bool, keeps: bool, release: dict[str, str]
+) -> None:
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(**release)
+    released = memory_reef.head["claude/CLAUDE.md"]
+    rules.write_text("one\ntwo\nmine\n")
+    install = memory_reef.open(tmp_path / "s", monkeypatch)
+    if lands:
+        memory_reef.broken = TimeoutError("no answer")
+    else:
+        monkeypatch.setattr(install, "import_files", lambda files: (_ for _ in ()).throw(TimeoutError("no answer")))
+    with pytest.raises(TimeoutError):
+        install.sync()
+    memory_reef.broken = None
+    with pytest.raises(HarnessSyncError, match="not sent yet: claude/CLAUDE.md"):
+        memory_reef.open(tmp_path / "s", monkeypatch).disconnect()
+    memory_reef.release(note="a later release\n")
+    posts = memory_reef.posts
+    if not keeps:
+        rules.write_text("one\ntwo\n")
+    memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    # What landed is not sent again, and what the person took back before it landed is never sent.
+    assert memory_reef.posts - posts == (lands != keeps)
+    assert memory_reef.head["claude/CLAUDE.md"] == released + ("mine\n" if keeps else "")
+    assert rules.read_text() == memory_reef.head["claude/CLAUDE.md"]
+
+
+def test_a_refused_send_is_not_kept_as_sent(tmp_path: Path, monkeypatch, memory_reef) -> None:
+    (tmp_path / "s" / "claude" / "CLAUDE.md").write_text("mine\n")
+    for refusal in (HarnessSyncError("a step runs"), ReefClientError(403, "no")):
+        install = memory_reef.open(tmp_path / "s", monkeypatch)
+        monkeypatch.setattr(install, "import_files", lambda files, refusal=refusal: (_ for _ in ()).throw(refusal))
+        with pytest.raises(type(refusal)):
+            install.sync()
+        install = HarnessInstall.open(tmp_path / "s")
+        assert "sending" not in install.record and install.unsent() == ["claude/CLAUDE.md"]
+
+
+def test_lines_that_both_changed_since_a_send_are_refused_and_stay(tmp_path: Path, monkeypatch, memory_reef) -> None:
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(rules="zero\none\ntwo\n")
+    with locked(tmp_path / "s" / SESSION_LOCK, fcntl.LOCK_SH):
+        rules.write_text("one\ntwo\nmine\n")
+        memory_reef.open(tmp_path / "s", monkeypatch).sync()
+        memory_reef.release(rules="zero\none\ntwo\ntheirs\n")
+        rules.write_text("one\ntwo\nmine, again\n")
+        with pytest.raises(HarnessSyncError, match="you both changed claude/CLAUDE.md"):
+            memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert rules.read_text() == "one\ntwo\nmine, again\n"
+
+
+@pytest.mark.parametrize(
+    ("theirs", "mine", "merged"),
+    [
+        ("0\na\nb\nc\n", "a\nb\nc\nd\n", "0\na\nb\nc\nd\n"),
+        ("a\nB\nc\n", "a\nB\nc\nd\n", "a\nB\nc\nd\n"),
+        ("a\nb\nc\nt\n", "a\nb\nc\nm\n", "a\nb\nc\nt\nm\n"),
+        ("b\nc\n", "a\nb\n", "b\n"),
+        ("a\nT\nc\n", "a\nM\nc\n", None),
+        ("a\nc\n", "a\nM\nc\n", None),
+    ],
+)
+def test_a_merge_keeps_what_each_side_changed(theirs: str, mine: str, merged: str | None) -> None:
+    if merged is None:
+        with pytest.raises(MergeConflictError):
+            merge_lines("a\nb\nc\n", theirs, mine)
+    else:
+        assert merge_lines("a\nb\nc\n", theirs, mine) == merged
+
+
+def test_a_send_from_another_artifact_names_it_and_reads_its_files(tmp_path: Path, split_reef, monkeypatch) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    posted: list[dict] = []
+    monkeypatch.setattr(install.harness_client, "post", lambda path, scenario, body: (posted.append(body) or {}, None))
+    install.import_files({"claude/CLAUDE.md": "x\n"}, "r7")
+    install.import_files({"claude/CLAUDE.md": "x\n"})
+    assert [body["base_artifact_id"] for body in posted] == ["r7", "r1"]
+    asked: list[str] = []
+    monkeypatch.setattr(install.harness_client, "get", lambda path, extra_headers: asked.append(path) or HEAD)
+    install.manifest("r7")
+    install.head()
+    assert "artifact_id=r7" in asked[0] and "artifact_id" not in asked[1]

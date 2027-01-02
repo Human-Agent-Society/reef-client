@@ -95,7 +95,7 @@ def set_up(install: HarnessInstall) -> str:
         old = HarnessInstall.open(directory)
         old.begin()
         # A new install writes the head over the files. What a session changed and no sync has sent would be lost.
-        if unsent := old.changed():
+        if unsent := old.unsent():
             raise HarnessSyncError(
                 f"the install at {directory} holds changes that Reef does not have: {', '.join(unsent)}. Send them "
                 "with reef-client harness sync, or drop them with reef-client harness sync --discard, then connect "

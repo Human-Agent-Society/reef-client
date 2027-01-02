@@ -29,7 +29,8 @@ when the agent exits sends what the session changed in the artifact, from a
 process of its own: the terminal is back at once. Reef refuses the send while a
 step runs, and the change then waits for the next ``run`` or ``sync``. ``sync`` sends the files changed since the install and
 installs the head; Reef merges the changes onto its head as each part's
-``merge`` says. An install writes only the files that differ, so a head that is
+``merge`` says. A change is sent as made from the text that it started from, which is the text last sent when a
+session has kept the install from moving since. A send whose answer never came is settled before the next one. An install writes only the files that differ, so a head that is
 the files just sent writes none, and it writes none while an agent session runs
 on the install. An install that is stopped at any point is not begun, or the next command completes it; a file that
 the person edits while it runs stays theirs, and the next sync sends it. ``--discard`` drops the changes instead. ``status`` shows where

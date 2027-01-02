@@ -35,6 +35,7 @@ from reef_client.harness.layout import (
     HarnessSyncError,
     locked,
 )
+from reef_client.harness.merge import MergeConflictError, merge_texts
 from reef_client.harness.shell import unroute
 
 
@@ -45,6 +46,12 @@ def required(manifest: Mapping[str, Any]) -> list[str]:
         f"the artifact requires {item.get('kind')} {item.get('name')}: {item.get('prompt') or 'no prompt given'}"
         for item in manifest.get("requires") or []
     ]
+
+
+def harness_files(manifest: Mapping[str, Any]) -> dict[str, str]:
+    """The files of ``manifest`` that sync, by render path."""
+    pattern = file_pattern(manifest["synced"])
+    return {path: text for path, text in manifest["files"].items() if pattern.fullmatch(path)}
 
 
 class HarnessInstall:
@@ -59,7 +66,8 @@ class HarnessInstall:
     once ``connect`` found it, the agent's own executable (``agent``), and
     the artifact whose files the agent's ``register`` commands last recorded
     (``registered``). ``started`` holds what the person's copy of a file started from where that is not the installed
-    artifact's text, and ``installing`` an install that is under way (``install``). Whoever writes the record holds
+    artifact's text, ``sending`` a send whose answer has not come (``send``),
+    and ``installing`` an install that is under way (``install``). Whoever writes the record holds
     ``SYNC_LOCK`` and reads the record after it has the lock (``reload``). The directory also holds ``SESSION_LOCK``, ``SYNC_LOCK`` and
     ``SYNC_LOG``. ``client`` reaches the Reef the record names, and
     ``harness_client`` the harness routes.
@@ -136,7 +144,8 @@ class HarnessInstall:
     def start(self, path: str) -> dict[str, Any]:
         """What the person's copy of the harness file at ``path`` started from: its ``digest``, ``None`` for no file,
         and the ``artifact_id`` of an artifact that holds it. It is the installed artifact's text, except for a file
-        whose edit an install left in place (``started``)."""
+        that was sent since (``record_sent``) or whose edit an install left in place. A start that no known artifact
+        holds has its ``text`` too, ``None`` for no file."""
         installed = {"digest": self.record["files"].get(path), "artifact_id": self.record.get("artifact_id")}
         return (self.record.get("started") or {}).get(path, installed)
 
@@ -169,8 +178,13 @@ class HarnessInstall:
 
     def head(self) -> dict[str, Any]:
         """The head artifact in the client form: the layer's files under this install, and the command."""
+        return self.manifest(None)
+
+    def manifest(self, artifact_id: str | None) -> dict[str, Any]:
+        """The artifact ``artifact_id``, or the head for ``None``, in the client form."""
+        named = {} if artifact_id is None else {"artifact_id": artifact_id}
         query = urllib.parse.urlencode(
-            {"form": "client", "service_url": self.record["reef_url"], "root": str(self.directory.resolve())}
+            {"form": "client", "service_url": self.record["reef_url"], "root": str(self.directory.resolve()), **named}
         )
         try:
             return self.harness_client.get(f"/reef/harness?{query}", extra_headers={SCENARIO: self.record["scenario"]})
@@ -184,8 +198,9 @@ class HarnessInstall:
         """The installed artifact's ID. An install from an older client holds only the ``release_id`` of its release."""
         return self.record.get("artifact_id") or self.record.get("release_id")
 
-    def import_files(self, files: Mapping[str, str]) -> dict[str, Any]:
-        """``POST /reef/harness/import``; HarnessSyncError for a refusal the person resolves: a file that fails
+    def import_files(self, files: Mapping[str, str], artifact_id: str | None = None) -> dict[str, Any]:
+        """``POST /reef/harness/import`` of ``files``, the whole harness as the person has it, which they made from the
+        artifact ``artifact_id``, by default the installed one; HarnessSyncError for a refusal the person resolves: a file that fails
         Reef's checks (HTTP 400), a file that the head changed too, or a step that is running (HTTP 409), and for a
         404, which may mean that ``harness_url`` serves no harness routes."""
         try:
@@ -195,8 +210,8 @@ class HarnessInstall:
                 {
                     "files": dict(files),
                     **(
-                        {"base_artifact_id": self.record["artifact_id"]}
-                        if self.record.get("artifact_id")
+                        {"base_artifact_id": artifact_id or self.record["artifact_id"]}
+                        if artifact_id or self.record.get("artifact_id")
                         else {"base_release_id": self.record["release_id"]}
                     ),
                 },
@@ -494,6 +509,155 @@ class HarnessInstall:
             with self.alone("an install that stopped half way completes at the next sync after it exits"):
                 self.finish_install()
 
+    def send(self) -> list[str]:
+        """Send each change of the person as made from the text that it started from; a line per new artifact.
+
+        Reef merges three texts of a file: the base artifact's, the head's and the person's. With another base than
+        the text that the person changed, an edit that Reef has looks new and one that they took back looks like none.
+        So the changes go in one request for each artifact that they started from. One that started from a text of no
+        known artifact is merged here with the head's text, and goes with the head as its base.
+        """
+        self.settle_sending()
+        files = self.synced()
+        by_artifact: dict[str | None, list[str]] = {}
+        merging = []
+        for path in self.changed(files):
+            start = self.start(path)
+            if "text" in start:
+                merging.append(path)
+            else:
+                by_artifact.setdefault(start["artifact_id"], []).append(path)
+        lines = []
+        installed = self.record.get("artifact_id")
+        for artifact_id, paths in by_artifact.items():
+            if artifact_id == installed and not self.record.get("started"):
+                base: Mapping[str, str] = files
+            else:
+                base = harness_files(self.manifest(artifact_id))
+            lines.extend(self.deliver(artifact_id, base, {path: files.get(path) for path in paths}, files))
+        if merging:
+            head = self.head()
+            theirs = harness_files(head)
+            merged, conflicts = {}, []
+            for path in merging:
+                try:
+                    merged[path] = merge_texts(self.start(path)["text"], theirs.get(path), files.get(path))
+                except MergeConflictError:
+                    conflicts.append(path)
+            if conflicts:
+                raise HarnessSyncError(
+                    f"artifact {head['artifact_id']} and you both changed {', '.join(conflicts)}: make each one match "
+                    "one side, or drop yours with sync --discard, then sync again"
+                )
+            lines.extend(self.deliver(head["artifact_id"], theirs, merged, files))
+        return lines
+
+    def deliver(
+        self,
+        artifact_id: str | None,
+        base: Mapping[str, str],
+        edits: Mapping[str, str | None],
+        files: Mapping[str, str],
+    ) -> list[str]:
+        """Send ``edits`` on ``base``, the harness files of ``artifact_id``, and record that Reef has them; a line when
+        that made an artifact. ``files`` are the person's own texts, which a merge may have changed in ``edits``.
+
+        The record names the send before it goes out. A stop, or an answer that never comes, leaves it there, and the
+        next sync finds out whether Reef took it (``settle_sending``).
+        """
+        local = {path: files.get(path) for path in edits}
+        self.record["sending"] = {"artifact_id": artifact_id, "edits": dict(edits), "local": local}
+        self.save()
+        sent = {path: text for path, text in {**base, **edits}.items() if text is not None}
+        try:
+            if artifact_id == self.record.get("artifact_id"):
+                answer = self.import_files(sent)
+            else:
+                answer = self.import_files(sent, artifact_id)
+        except (HarnessSyncError, ReefClientError) as exc:
+            if isinstance(exc, HarnessSyncError) or exc.status < 500:
+                # Reef refused it, so it holds none of it.
+                del self.record["sending"]
+                self.save()
+            raise
+        # A merge can give a file another text than the one sent, so only an artifact that is the files sent holds it.
+        self.record_sent(local, None if answer.get("merged") or edits != local else answer.get("artifact_id"))
+        if not answer["changed"]:
+            return [f"artifact {answer.get('artifact_id')} holds {', '.join(edits)} already"]
+        onto = f", merged onto artifact {answer['parent_artifact_id']}" if answer["merged"] else ""
+        return [f"sent {', '.join(edits)} as artifact {answer['artifact_id']}{onto}"]
+
+    def record_sent(self, local: Mapping[str, str | None], artifact_id: str | None) -> None:
+        """Record that Reef has the texts ``local``, in the artifact ``artifact_id`` when one is known to hold them:
+        what the person does to such a file from now on starts from that text."""
+        started = dict(self.record.get("started") or {})
+        for path, text in local.items():
+            known = {} if artifact_id is not None else {"text": text}
+            started[path] = {"digest": None if text is None else digest(text), "artifact_id": artifact_id, **known}
+        self.record["started"] = started
+        self.record.pop("sending", None)
+        self.save()
+
+    def find_starts(self, manifest: Mapping[str, Any]) -> None:
+        """Name ``manifest`` as the artifact of each start that it holds and that had none."""
+        files = harness_files(manifest)
+        started = self.record.get("started") or {}
+        found = {
+            path: start for path, start in started.items() if "text" in start and files.get(path) == start["text"]
+        }
+        if found:
+            named = {
+                path: {"digest": start["digest"], "artifact_id": manifest["artifact_id"]}
+                for path, start in found.items()
+            }
+            self.record["started"] = {**started, **named}
+            self.save()
+
+    def settle_sending(self) -> None:
+        """Find out whether Reef took a send whose answer never came, and record it.
+
+        Sending it again could publish what the person took back since, and add a line twice. The artifacts from the
+        head back to the base of the send tell: one of them holds the edits, or is its parent with the edits merged.
+        """
+        sending = self.record.get("sending")
+        if not sending:
+            return
+        edits = sending["edits"]
+        base = self.manifest(sending["artifact_id"])
+        before = harness_files(base)
+        manifest = self.head()
+        taken = False
+        while True:
+            files = harness_files(manifest)
+            taken = all(files.get(path) == text for path, text in edits.items())
+            parent_id = manifest.get("parent_artifact_id")
+            if taken or parent_id is None or manifest["artifact_id"] == base["artifact_id"]:
+                break
+            try:
+                parent = self.manifest(parent_id)
+            except HarnessSyncError:  # Reef keeps it no more
+                break
+            theirs = harness_files(parent)
+            with contextlib.suppress(MergeConflictError):
+                merged = {path: merge_texts(before.get(path), theirs.get(path), text) for path, text in edits.items()}
+                taken = all(files.get(path) == text for path, text in merged.items()) and any(
+                    theirs.get(path) != text for path, text in merged.items()
+                )
+            if taken:
+                break
+            manifest = parent
+        if taken:
+            self.record_sent(sending["local"], None)
+            self.find_starts(manifest)
+        else:
+            del self.record["sending"]
+            self.save()
+
+    def unsent(self) -> list[str]:
+        """The harness files whose changes Reef is not known to have: those ``changed``, and those of a send whose
+        answer never came."""
+        return sorted({*self.changed(), *(self.record.get("sending") or {"edits": ()})["edits"]})
+
     def sync(self, *, discard: bool = False) -> str:
         """Send the changed files, then install the head; a report. The caller holds ``SYNC_LOCK``.
 
@@ -504,23 +668,13 @@ class HarnessInstall:
         """
         self.begin()
         previous = self.installed_id
-        files = {} if discard else self.synced()
-        changed = [] if discard else self.changed(files)
-        lines = []
-        if changed:
-            answer = self.import_files(files)
-            if answer["changed"]:
-                onto = f", merged onto artifact {answer['parent_artifact_id']}" if answer["merged"] else ""
-                lines.append(f"sent {', '.join(changed)} as artifact {answer['artifact_id']}{onto}")
-            # Reef has these texts now: the head replaces them, and a text that comes after them is a new edit.
-            sent = {path: digest(files[path]) if path in files else None for path in changed}
-            self.record["started"] = {
-                **(self.record.get("started") or {}),
-                **{path: {**self.start(path), "digest": checksum} for path, checksum in sent.items()},
-            }
-            self.save()
+        lines = [] if discard else self.send()
         manifest = self.head()
-        if manifest["artifact_id"] == previous and not changed and not discard and not self.record.get("started"):
+        if discard:
+            self.record.pop("sending", None)
+        else:
+            self.find_starts(manifest)
+        if manifest["artifact_id"] == previous and not discard and not lines and not self.record.get("started"):
             return f"artifact {previous} is installed and is the head"
         with locked(self.directory / SESSION_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB) as alone:
             if not alone and self.differing(manifest, keep=not discard):
@@ -559,7 +713,7 @@ class HarnessInstall:
         ``SYNC_LOCK``."""
         if not discard:
             self.begin()
-        changed = [] if discard else self.changed()
+        changed = [] if discard else self.unsent()
         if changed:
             raise HarnessSyncError(f"not sent yet: {', '.join(changed)}. Sync them, or disconnect with --discard")
         unfinished = self.unregister()
@@ -629,7 +783,7 @@ class HarnessInstall:
             signal.signal(signal.SIGINT, interrupt)
         # A send that ended during the session moved the record on disk.
         try:
-            changed = HarnessInstall.open(self.directory).changed()
+            changed = HarnessInstall.open(self.directory).unsent()
         except (HarnessSyncError, OSError) as exc:
             print(f"the session's changes wait for the next sync: {exc}", file=sys.stderr)
             changed = []
