@@ -669,3 +669,79 @@ def test_a_run_starts_the_agent_when_reef_does_not_answer(running, monkeypatch, 
     assert HarnessInstall.open(install.directory, timeout_s=1.0).run([]) == 0
     assert seen.read_text() == "--settings x key=k-secret\n"
     assert "kept your files on artifact r1: Reef did not answer" in capfd.readouterr().err
+
+
+def not_utf8(path: Path, _elsewhere: Path) -> None:
+    path.write_bytes("caf\u00e9 first\n".encode("latin-1"))
+
+
+def a_link(path: Path, elsewhere: Path) -> None:
+    path.replace(elsewhere / "mine.md")
+    path.symlink_to(elsewhere / "mine.md")
+
+
+def a_link_to_nothing(path: Path, elsewhere: Path) -> None:
+    path.unlink()
+    path.symlink_to(elsewhere / "missing.md")
+
+
+def below_a_link(path: Path, elsewhere: Path) -> None:
+    path.parent.replace(elsewhere / "fix")
+    path.parent.symlink_to(elsewhere / "fix", target_is_directory=True)
+
+
+def a_directory(path: Path, _elsewhere: Path) -> None:
+    path.unlink()
+    path.mkdir()
+
+
+def unreadable(path: Path, _elsewhere: Path) -> None:
+    path.chmod(0)
+
+
+@pytest.mark.parametrize("change", [not_utf8, a_link, a_link_to_nothing, below_a_link, a_directory, unreadable])
+def test_a_file_that_cannot_be_sent_is_never_sent_as_removed(
+    tmp_path: Path, split_reef, monkeypatch, capsys, change
+) -> None:
+    """Reef takes a file that a sync leaves out for one that the person removed: it removed the file for everyone, and
+    the install of that head then deleted the person's own copy."""
+    if change is unreadable and os.geteuid() == 0:
+        read_bytes = Path.read_bytes
+
+        def refused(self: Path) -> bytes:
+            if self.stat().st_mode & 0o400 == 0:
+                raise PermissionError(13, "Permission denied", str(self))
+            return read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", refused)
+        monkeypatch.setattr(Path, "read_text", lambda self, encoding="utf-8": refused(self).decode(encoding))
+    control, harness = split_reef
+    skill = "claude/skills/fix/SKILL.md"
+    head = {**HEAD, "files": {**HEAD["files"], skill: "skill\n"}}
+    harness.answers["GET", "/reef/harness"] = head
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    (install.directory / "claude" / "CLAUDE.md").write_text("An edit beside it.\n")
+    (tmp_path / "elsewhere").mkdir()
+    change(install.directory / skill, tmp_path / "elsewhere")
+    with pytest.raises((HarnessSyncError, PermissionError), match="SKILL.md|skills/fix is a link"):
+        install.sync()
+    install.try_sync()
+    assert "kept your files on artifact r1" in capsys.readouterr().err
+    assert ("POST", "/reef/harness/import") not in harness.requests
+    assert os.path.lexists(install.directory / skill)
+    # What is no file of Reef's is the person's own, and holds up nothing.
+    with pytest.raises((HarnessSyncError, PermissionError)):
+        install.disconnect()
+    assert install.disconnect(discard=True).startswith("removed the install")
+
+
+def test_a_file_that_the_person_removed_is_still_sent_as_removed(tmp_path: Path, split_reef) -> None:
+    control, harness = split_reef
+    install = HarnessInstall.create(tmp_path / "s", control.url, "s", token=None, harness_url=harness.url)
+    install.connect()
+    (install.directory / "claude" / "memory").mkdir()
+    (install.directory / "claude" / "memory" / "own.md").write_bytes(b"\xff")
+    assert install.changed() == []
+    (install.directory / "claude" / "CLAUDE.md").unlink()
+    assert install.synced() == {} and install.changed() == ["claude/CLAUDE.md"]

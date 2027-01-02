@@ -22,7 +22,7 @@ from typing import Any
 from reef_client.client import ReefClient, ReefClientError
 from reef_client.headers import SCENARIO
 from reef_client.harness.agent import find_agent
-from reef_client.harness.files import digest, file_pattern, synced_files
+from reef_client.harness.files import digest, file_pattern, held_back, synced_files
 from reef_client.harness.layout import (
     INSTALL_FILE,
     NO_TOKEN_KEY,
@@ -111,8 +111,18 @@ class HarnessInstall:
         return self.record.get("harness_url") or self.record["reef_url"]
 
     def synced(self) -> dict[str, str]:
-        """The harness files of the install as they are now, by render path (``synced_files``)."""
-        return synced_files(self.directory, self.record["synced"])
+        """The harness files of the install as they are now, by render path (``synced_files``).
+
+        HarnessSyncError naming a file of the installed artifact that is there and cannot be sent: Reef would take it
+        for one that the person removed, and remove it for everyone.
+        """
+        files = synced_files(self.directory, self.record["synced"])
+        pattern = file_pattern(self.record["synced"])
+        missing = [path for path in self.record["files"] if pattern.fullmatch(path) and path not in files]
+        reasons = [reason for path in missing if (reason := held_back(self.directory, path)) is not None]
+        if reasons:
+            raise HarnessSyncError(f"nothing was sent, and your files stay as they are: {'; '.join(reasons)}")
+        return files
 
     def changed(self, files: Mapping[str, str] | None = None) -> list[str]:
         """The harness files of the install that differ from the installed artifact: changed, added or removed.
@@ -374,8 +384,8 @@ class HarnessInstall:
 
     def disconnect(self, *, discard: bool = False) -> str:
         """Remove the install; HarnessSyncError while it holds changes not sent, unless ``discard``."""
-        changed = self.changed()
-        if changed and not discard:
+        changed = [] if discard else self.changed()
+        if changed:
             raise HarnessSyncError(f"not sent yet: {', '.join(changed)}. Sync them, or disconnect with --discard")
         unfinished = self.unregister()
         shutil.rmtree(self.directory)
@@ -392,6 +402,8 @@ class HarnessInstall:
         try:
             print(self.sync(), file=sys.stderr)
         except HarnessSyncError as exc:
+            print(f"{kept}: {exc}", file=sys.stderr)
+        except PermissionError as exc:
             print(f"{kept}: {exc}", file=sys.stderr)
         except (ReefClientError, OSError) as exc:
             print(f"{kept}: Reef did not answer ({failure_text(exc)}); the next run syncs", file=sys.stderr)
@@ -440,7 +452,11 @@ class HarnessInstall:
         finally:
             signal.signal(signal.SIGINT, interrupt)
         # A send that ended during the session moved the record on disk.
-        changed = HarnessInstall.open(self.directory).changed()
+        try:
+            changed = HarnessInstall.open(self.directory).changed()
+        except (HarnessSyncError, OSError) as exc:
+            print(f"the session's changes wait for the next sync: {exc}", file=sys.stderr)
+            changed = []
         if changed:
             with log.open("w", encoding="utf-8") as report_file:
                 subprocess.Popen(

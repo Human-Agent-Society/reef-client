@@ -63,6 +63,7 @@ from reef_client.harness.layout import (
 from reef_client.harness.files import (
     digest,
     file_pattern,
+    held_back,
     synced_files,
     template_matches,
 )
@@ -117,6 +118,7 @@ __all__ = [
     "failure_text",
     "file_pattern",
     "find_agent",
+    "held_back",
     "install_agent",
     "install_directory",
     "installed_agent",
