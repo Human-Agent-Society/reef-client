@@ -1001,17 +1001,19 @@ class MemoryReef:
         self.artifacts = [(files, None)]
         self.broken: BaseException | None = None
         self.posts = 0
+        self.head_number = 0
 
     def release(self, **changes: str | None) -> None:
         names = {"rules": "claude/CLAUDE.md", "fix": "claude/skills/fix/SKILL.md", "note": "claude/memory/note.md"}
-        files = {**self.artifacts[-1][0], **{names[name]: text for name, text in changes.items()}}
+        files = {**self.head, **{names[name]: text for name, text in changes.items()}}
         self.commit({path: text for path, text in files.items() if text is not None})
 
     def commit(self, files: dict[str, str]) -> None:
-        self.artifacts.append((files, f"r{len(self.artifacts) - 1}"))
+        self.artifacts.append((files, f"r{self.head_number}"))
+        self.head_number = len(self.artifacts) - 1
 
     def manifest(self, artifact_id: str | None = None) -> dict:
-        number = len(self.artifacts) - 1 if artifact_id is None else int(artifact_id[1:])
+        number = self.head_number if artifact_id is None else int(artifact_id[1:])
         files, parent = self.artifacts[number]
         return {
             "artifact_id": f"r{number}",
@@ -1054,7 +1056,7 @@ class MemoryReef:
 
     @property
     def head(self) -> dict[str, str]:
-        return self.artifacts[-1][0]
+        return self.artifacts[self.head_number][0]
 
 
 @pytest.fixture
@@ -1119,6 +1121,33 @@ def test_a_send_without_an_answer_is_settled_before_the_next(
     assert memory_reef.posts - posts == (lands != keeps)
     assert memory_reef.head["claude/CLAUDE.md"] == released + ("mine\n" if keeps else "")
     assert rules.read_text() == memory_reef.head["claude/CLAUDE.md"]
+
+
+@pytest.mark.parametrize("lands", [True, False])
+@pytest.mark.parametrize("restored", [None, 0, 2])
+def test_an_edit_that_an_older_artifact_held_is_not_taken_for_sent(
+    tmp_path: Path, monkeypatch, memory_reef, lands: bool, restored: int | None
+) -> None:
+    """Reef once had the same text and lost it again before the send. An older artifact can also become the head."""
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    memory_reef.release(rules="one\ntwo\nmine\n")
+    memory_reef.release(rules="one\ntwo\n")
+    memory_reef.release(note="a note\n")
+    rules.write_text("one\ntwo\nmine\n")
+    install = memory_reef.open(tmp_path / "s", monkeypatch)
+    if lands:
+        memory_reef.broken = TimeoutError("no answer")
+    else:
+        monkeypatch.setattr(install, "import_files", lambda *_: (_ for _ in ()).throw(TimeoutError("no answer")))
+    with pytest.raises(TimeoutError):
+        install.sync()
+    memory_reef.broken = None
+    if restored is not None:
+        memory_reef.head_number = restored
+    posts = memory_reef.posts
+    memory_reef.open(tmp_path / "s", monkeypatch).sync()
+    assert memory_reef.posts - posts == (not lands or restored is not None)
+    assert rules.read_text() == memory_reef.head["claude/CLAUDE.md"] == "one\ntwo\nmine\n"
 
 
 def test_a_refused_send_is_not_kept_as_sent(tmp_path: Path, monkeypatch, memory_reef) -> None:
