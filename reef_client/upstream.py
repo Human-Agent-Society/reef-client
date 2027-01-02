@@ -25,7 +25,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
-from typing import TypeVar
+from typing import Any, TypeVar
 
 #: The methods of a request that may be sent a second time when the first may have arrived (RFC 9110, 9.2.2).
 REPLAYABLE = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
@@ -215,6 +215,44 @@ if hasattr(os, "register_at_fork"):
 Answer = TypeVar("Answer")
 
 
+class HeadLines:
+    """The start of a response as ``http.client`` reads it, line by line: ``last`` is the line that it read last."""
+
+    def __init__(self, source: Any) -> None:
+        self.source = source
+        self.last = b""
+
+    def readline(self, limit: int = -1) -> bytes:
+        self.last = self.source.readline(limit)
+        return self.last
+
+    def close(self) -> None:
+        self.source.close()
+
+
+class WholeHeadResponse(http.client.HTTPResponse):
+    """The response of ``http.client``, which refuses a head that ends before its empty line.
+
+    ``http.client`` takes the end of the connection for the end of the head. An answer that is cut there can have
+    lost its ``Content-Length``, and then reads as a whole answer without a body.
+    """
+
+    fp: Any
+
+    def begin(self) -> None:
+        if self.headers is not None:  # as ``http.client`` does: the head was read before
+            return
+        source = self.fp
+        lines = self.fp = HeadLines(source)
+        try:
+            super().begin()
+        finally:
+            if self.fp is lines:  # a status line that it cannot read closes the response
+                self.fp = source
+        if not lines.last:
+            raise http.client.RemoteDisconnected("Remote end closed connection inside the headers of its response")
+
+
 def ask(
     pool: UpstreamPool | None,
     origin: Origin,
@@ -256,6 +294,7 @@ def ask(
             kept.close()
             raise
     connection = connect()
+    connection.response_class = WholeHeadResponse
     try:
         send(connection)
         return connection, receive(connection)
