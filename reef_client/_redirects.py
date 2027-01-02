@@ -83,7 +83,8 @@ def failure_class(kind: Any) -> Any:
 def url_error(error: Exception) -> Exception:
     """The ``URLError`` for ``error``, which is its ``reason``: an instance of the class of ``error`` too, with its
     attributes."""
-    kind = failure_class(type(error))
+    original: Any = type(error)
+    kind = failure_class(original)
     failure: Any = kind.__new__(kind)
     failure.__dict__.update(error.__dict__)
     failure.args, failure.reason = (error,), error  # as ``URLError`` has them
