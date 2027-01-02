@@ -226,7 +226,7 @@ class HarnessInstall:
         paths = [path for path in self.record["files"] if path not in files and targets[path].exists()]
         for path, text in files.items():
             target = targets[path]
-            if not target.is_file() or target.read_text(encoding="utf-8", errors="replace") != text:
+            if not target.is_file() or target.read_bytes() != text.encode("utf-8"):
                 paths.append(path)
         return sorted(paths)
 
@@ -256,7 +256,7 @@ class HarnessInstall:
         for path in written:
             target = self.target(path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(files[path], encoding="utf-8")
+            target.write_bytes(files[path].encode("utf-8"))
         self.record.pop("release_id", None)
         self.record.update(
             artifact_id=manifest["artifact_id"],

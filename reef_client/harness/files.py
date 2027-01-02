@@ -26,7 +26,7 @@ def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
     Only the directories that a template names are listed, so the cost follows the harness files and not what else
     the directory holds, such as an agent's sessions or its packages. A link is never followed, to a file or to a
     directory: what it names is outside the install. A file that is not UTF-8 text is left out; ``held_back`` tells
-    it, and a link, from a file that is gone.
+    it, and a link, from a file that is gone. The text keeps the line ends of the file.
     """
     pattern = file_pattern(templates)
     found: set[Path] = set()
@@ -37,7 +37,7 @@ def synced_files(directory: Path, templates: Sequence[str]) -> dict[str, str]:
         relative = path.relative_to(directory).as_posix()
         if pattern.fullmatch(relative):
             try:
-                files[relative] = path.read_text(encoding="utf-8")
+                files[relative] = path.read_bytes().decode("utf-8")
             except UnicodeDecodeError:
                 continue
     return files

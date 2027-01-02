@@ -714,7 +714,6 @@ def test_a_file_that_cannot_be_sent_is_never_sent_as_removed(
             return read_bytes(self)
 
         monkeypatch.setattr(Path, "read_bytes", refused)
-        monkeypatch.setattr(Path, "read_text", lambda self, encoding="utf-8": refused(self).decode(encoding))
     control, harness = split_reef
     skill = "claude/skills/fix/SKILL.md"
     head = {**HEAD, "files": {**HEAD["files"], skill: "skill\n"}}
@@ -745,3 +744,18 @@ def test_a_file_that_the_person_removed_is_still_sent_as_removed(tmp_path: Path,
     assert install.changed() == []
     (install.directory / "claude" / "CLAUDE.md").unlink()
     assert install.synced() == {} and install.changed() == ["claude/CLAUDE.md"]
+
+
+@pytest.mark.parametrize("text", ["one\r\ntwo\r\n", "one\rtwo", "one\r\ntwo\nthree\r", "\ufeffone\n"])
+def test_line_ends_are_installed_and_sent_as_they_are(tmp_path: Path, monkeypatch, text: str) -> None:
+    """A read that made every line end a newline counted an installed file as changed by the person, and a sync then
+    sent the newlines as the person's edit."""
+    install = HarnessInstall.create(tmp_path / "s", "http://reef.invalid", "s", token=None)
+    head = {"artifact_id": "r1", "files": {"claude/CLAUDE.md": text}, "run": {}, "synced": SYNCED}
+    install.install(head)
+    rules = tmp_path / "s" / "claude" / "CLAUDE.md"
+    assert rules.read_bytes() == text.encode("utf-8")
+    assert install.synced() == head["files"] and install.changed() == [] and install.install(head) == []
+    # The same lines with other line ends are another text, which the head replaces.
+    rules.write_bytes(text.replace("\r", "\n").encode("utf-8") + b"\n")
+    assert install.changed() == ["claude/CLAUDE.md"] and install.install(head) == ["claude/CLAUDE.md"]
