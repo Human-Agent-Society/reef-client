@@ -32,6 +32,7 @@ from reef_client.stream_fold import (
     object_of,
     objects,
 )
+from reef_client.text_runs import TextRun
 
 #: The message fields that carry a model's reasoning text: vLLM writes ``reasoning``, and others ``reasoning_content``.
 #: Both directions carry them as they carry any other field; the name stays for callers of 0.4.1.
@@ -151,8 +152,18 @@ class SSEAccumulator:
 
     def __init__(self) -> None:
         self.decoder = SSEFrameDecoder()
-        self.fold = StreamFold()
         self.done = False
+        self._fold = StreamFold()
+        #: The events that wait to be folded as one. A subclass that reads each event gets each.
+        self._run = TextRun() if type(self)._apply_chunk is SSEAccumulator._apply_chunk else None
+
+    @property
+    def fold(self) -> StreamFold:
+        """The fold of every event so far."""
+        event = self._run.joined() if self._run is not None else None
+        if event is not None:
+            self._fold.add(event)
+        return self._fold
 
     def feed(self, data: bytes) -> None:
         for frame in self.decoder.feed(data):
@@ -163,13 +174,19 @@ class SSEAccumulator:
         self.read_frame(self.decoder.finish())
 
     def read_frame(self, frame: bytes) -> None:
+        run = self._run
+        if run is not None and run.take(frame):
+            return
         # A malformed event costs its own content, never the stream (``frame_values``): the relay is mid-flight to
         # the client and the turn is still worth capturing from the events that do parse.
-        for value in frame_values(frame):
+        values = list(frame_values(frame))
+        for value in values:
             if isinstance(value, str):
                 self.done = True
             else:
                 self._apply_chunk(value)
+        if run is not None and len(values) == 1 and isinstance(values[0], dict):
+            run.start(frame, values[0])
 
     def _apply_chunk(self, chunk: dict[str, Any]) -> None:
         self.fold.add(chunk)

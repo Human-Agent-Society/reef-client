@@ -262,6 +262,58 @@ def merge_reasoning_details(details: list[Any], fragments: Sequence[Any]) -> Non
     details[:] = joined.value
 
 
+#: The one field of an Anthropic delta that holds its text, by the type of the delta.
+TEXT_OF_DELTA = {"text_delta": "text", "thinking_delta": "thinking", "input_json_delta": "partial_json"}
+
+
+def text_of_delta(event: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """The one text that ``event`` adds to a reply, as the object and the name of its field, or None.
+
+    With a place, :class:`StreamFold` makes the same response of two events that differ in this text alone as of one
+    with the two texts joined: the fold adds the text up, and sets every other field of the event to the value that
+    it has already. The answer is None for an event of which that is not sure.
+    """
+    kind = event.get("type")
+    if event.get("error") is not None:
+        return None
+    if isinstance(kind, str):
+        delta = event.get("delta")
+        if kind == "content_block_delta" and isinstance(delta, dict) and len(delta) == 2:
+            name = TEXT_OF_DELTA.get(delta["type"]) if isinstance(delta.get("type"), str) else None
+            return (delta, name) if name is not None and isinstance(delta.get(name), str) else None
+        if kind.startswith("response.") and kind.endswith(".delta") and isinstance(delta, str):
+            return None if "response" in event else (event, "delta")
+        return None
+    choices = event.get("choices")
+    if kind is not None or not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return None
+    choice = choices[0]
+    delta = choice.get("delta")
+    if not isinstance(delta, dict) or any(
+        value is not None and field not in _CHOICE_FIELDS for field, value in choice.items()
+    ):
+        return None
+    # A text that is empty adds nothing, however often it comes, so one that is not empty is the text of the event.
+    places: list[tuple[dict[str, Any], str]] = []
+    for field, value in delta.items():
+        if value is None or field == "role":
+            continue
+        if field == "tool_calls" and isinstance(value, list):
+            if not value:
+                continue
+            call = value[0]
+            function = call.get("function") if isinstance(call, dict) else None
+            if len(value) > 1 or not isinstance(function, dict) or function.get("name"):
+                return None
+            places.append((function, "arguments"))
+        else:
+            places.append((delta, field))
+    if any(not isinstance(holder.get(field), str) for holder, field in places):
+        return None
+    filled = [place for place in places if place[0][place[1]]] or places
+    return filled[0] if len(filled) == 1 else None
+
+
 class StreamFold:
     """The response that the JSON events of one streamed reply fold into, in the reply's own dialect.
 
@@ -702,4 +754,5 @@ __all__ = [
     "object_of",
     "objects",
     "summed_fields",
+    "text_of_delta",
 ]

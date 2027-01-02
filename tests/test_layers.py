@@ -31,7 +31,8 @@ ALLOWED = {
     "recipe": {"_http", "errors", "task_archive"},
     # The wire format: frames, then the fold; ``provider_protocol`` gives the names of both.
     "provider_protocol": {"sse_frames", "stream_fold"},
-    "sse": {"sse_frames", "stream_fold"},
+    "text_runs": {"sse_frames", "stream_fold"},
+    "sse": {"sse_frames", "stream_fold", "text_runs"},
     # Serve mode: the relay and the capture store stand alone, and only ``serve`` knows both.
     "record_import": {"headers"},
     "relay": {"headers", "sse", "upstream"},
